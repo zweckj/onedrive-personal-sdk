@@ -60,6 +60,26 @@ children = await client.list_children(folder.id)
 
 ```
 
+# Downloading files
+
+`download_drive_item` returns a `ResponseChunkIterator`, an async iterator over the body chunks that owns the HTTP response. The response is closed once the body is fully read, when reading fails, or when the iterator is closed.
+
+```python
+# Read the whole (small) file
+data = await (await client.download_drive_item("root:/path/to/file.txt:")).read()
+
+# Stream a large file
+stream = await client.download_drive_item(item.id)
+async for chunk in stream:
+    ...
+
+# If you may stop reading early, close the stream to release the connection
+async with await client.download_drive_item(item.id) as stream:
+    async for chunk in stream:
+        if done:
+            break
+```
+
 # Uploading files
 
 Smaller files (<250MB) can be uploaded with the `upload` method. All files need to be provided as AsyncIterators. Such a generator can be created from `aiofiles`.
