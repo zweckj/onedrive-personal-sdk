@@ -29,7 +29,9 @@ class Item(DataClassJSONMixin):
     parent_reference: ItemParentReference = field(
         metadata=field_options(alias="parentReference")
     )
-    created_by: IdentitySet = field(metadata=field_options(alias="createdBy"))
+    created_by: IdentitySet | None = field(
+        metadata=field_options(alias="createdBy"), default=None
+    )
     size: int | None = None
     description: str | None = None
 

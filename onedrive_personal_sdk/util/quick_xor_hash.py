@@ -1,5 +1,7 @@
 """Calculate the QuickXorHash of a given input."""
 
+from __future__ import annotations
+
 import struct
 import base64
 
@@ -25,7 +27,7 @@ class QuickXorHash:
         """Get the size of the digest."""
         return (self.witdth_in_bits - 1) // 8 + 1
 
-    def update(self, data: bytes) -> None:
+    def update(self, data: bytes | bytearray | memoryview) -> None:
         """Update the hash with the given data."""
         if not data:
             return
