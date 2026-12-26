@@ -144,9 +144,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
         self._buffer = UploadBuffer()
         self._quick_xor_hash = QuickXorHash()
         self._hashed_until = 0
-        self._upload_result = LargeFileChunkUploadResult(
-            datetime.now(timezone.utc), ["0-"]
-        )
+        self._upload_result = LargeFileChunkUploadResult(next_expected_ranges=["0-"])
 
     @classmethod
     async def upload(
@@ -248,6 +246,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
     ) -> File:
         """Upload the file to the session."""
 
+        self._upload_result.expiration_date_time = upload_session.expiration_date_time
         retries = 0
         result = {}
         total_uploaded_bytes = 0
