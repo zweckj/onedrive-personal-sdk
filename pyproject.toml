@@ -13,6 +13,7 @@ classifiers = [
     "Intended Audience :: Developers",
     "Natural Language :: English",
     "Programming Language :: Python",
+    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
@@ -20,7 +21,7 @@ dependencies = [
     "mashumaro >= 3.9.1",
     "numpy >= 1.24.0",
 ]
-requires-python = ">= 3.9"
+requires-python = ">= 3.11"
 
 [project.urls]
 Homepage = "https://github.com/zweckj/onedrive-personal-sdk"
@@ -35,7 +36,7 @@ dev = [
     "pytest == 8.3.3",
     "pytest-asyncio == 0.24.0",
     "pytest-cov == 6.0.0",
-    "aiointercept == 1.0.0; python_version >= '3.11'",
+    "aiointercept == 1.0.0",
 ]
 
 [tool.pytest.ini_options]
