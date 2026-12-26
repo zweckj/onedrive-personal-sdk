@@ -9,6 +9,8 @@ from contextlib import suppress
 from datetime import datetime, timezone
 
 from aiohttp import ClientSession
+from aiohttp.abc import AbstractStreamWriter
+from aiohttp.payload import BytesPayload
 from mashumaro.exceptions import MissingField
 
 from onedrive_personal_sdk.clients.base import OneDriveBaseClient
@@ -43,7 +45,30 @@ TARGET_CHUNK_DURATION = 5.0  # Target duration per chunk in seconds
 # single slow or fast request can't swing it from one extreme to the other
 MAX_CHUNK_SIZE_FACTOR = 2
 
+# Chunks are handed to the connection in pieces of this size
+UPLOAD_WRITE_SIZE = 1024 * 1024
+
 _LOGGER = logging.getLogger(__name__)
+
+
+class _ChunkPayload(BytesPayload):
+    """Write a chunk in pieces, waiting for the connection in between.
+
+    As one block, it would be encrypted at once, which blocks the event loop and
+    keeps an encrypted copy of the whole chunk in memory.
+    """
+
+    async def write(self, writer: AbstractStreamWriter) -> None:
+        """Write the whole chunk."""
+        await self.write_with_length(writer, None)
+
+    async def write_with_length(
+        self, writer: AbstractStreamWriter, content_length: int | None
+    ) -> None:
+        """Write the chunk up to the given length."""
+        chunk = memoryview(self._value)[:content_length]
+        for start in range(0, len(chunk), UPLOAD_WRITE_SIZE):
+            await writer.write(chunk[start : start + UPLOAD_WRITE_SIZE])
 
 
 class _StreamPrefetcher:
@@ -376,8 +401,9 @@ class LargeFileUploadClient(OneDriveBaseClient):
                         total_uploaded_bytes = 0
                         continue
 
-                self._buffer.buffer = self._buffer.buffer[total_uploaded_bytes:]
-                self._buffer.start_byte = self._start
+                if total_uploaded_bytes:  # don't copy an unchanged buffer
+                    self._buffer.buffer = self._buffer.buffer[total_uploaded_bytes:]
+                    self._buffer.start_byte = self._start
 
         # upload the remaining bytes
         if self._buffer.buffer:
@@ -482,7 +508,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
             url=upload_url,
             authorize=False,
             headers=headers,
-            data=chunk_data,
+            data=_ChunkPayload(chunk_data),
         )
         chunk_duration = time.monotonic() - chunk_start_time
 

@@ -7,6 +7,7 @@ from unittest.mock import DEFAULT, AsyncMock, Mock, call, patch
 
 import pytest
 from aiohttp import ClientSession
+from aiohttp.http_writer import StreamWriter
 from aiointercept import aiointercept
 
 from onedrive_personal_sdk.clients.large_file_upload import (
@@ -50,7 +51,10 @@ def no_retry_delay() -> Iterator[None]:
         yield
 
 
-@pytest.fixture(params=[100_000, SIZE], ids=["small_reads", "single_read"])
+@pytest.fixture(
+    params=[100_000, CHUNK_UNIT_SIZE, SIZE],
+    ids=["small_reads", "reads_that_fill_a_chunk", "single_read"],
+)
 def upload(request: pytest.FixtureRequest, session: ClientSession) -> Upload:
     """Upload CONTENT, read from the source in small pieces or all at once."""
 
@@ -318,6 +322,26 @@ async def test_first_chunk_session_expired(
 
     with pytest.raises(UploadSessionExpired):
         await upload()
+
+
+async def test_chunks_are_written_in_pieces(
+    mock_api: aiointercept, upload: Upload
+) -> None:
+    """Test a chunk isn't handed to the connection as one block."""
+    accept_upload(mock_api, CHUNK, 2 * CHUNK, 3 * CHUNK)
+
+    with (
+        patch(
+            "onedrive_personal_sdk.clients.large_file_upload.UPLOAD_WRITE_SIZE", 100_000
+        ),
+        patch.object(
+            StreamWriter, "write", autospec=True, side_effect=StreamWriter.write
+        ) as write,
+    ):
+        await upload()
+
+    assert max(len(call.args[1]) for call in write.call_args_list) == 100_000
+    assert sent_ranges(mock_api)[-1] == (3 * CHUNK, SIZE)
 
 
 async def test_upload_single_request(mock_api: aiointercept, upload: Upload) -> None:
