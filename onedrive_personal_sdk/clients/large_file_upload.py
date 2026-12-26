@@ -18,6 +18,7 @@ from onedrive_personal_sdk.exceptions import (
     ExpectedRangeNotInBufferError,
     HashMismatchError,
     HttpRequestException,
+    NotFoundError,
     OneDriveException,
     UploadSessionExpired,
 )
@@ -382,19 +383,12 @@ class LargeFileUploadClient(OneDriveBaseClient):
         if self._buffer.buffer:
             _LOGGER.debug("Last chunk")
             self._hash_until(self._start + self._buffer.length)
-            # try:
-            result = await self._async_upload_chunk(
-                upload_session.upload_url,
-                self._start,
-                self._start + self._buffer.length - 1,
-                self._buffer.buffer,
-            )
+            last_chunk_size = self._buffer.length
+            result = await self._upload_last_chunk(upload_session)
             self._start += self._buffer.length
-            total_progress_bytes += self._buffer.length
+            total_progress_bytes += last_chunk_size
             if self._progress_callback:
                 self._progress_callback(total_progress_bytes)
-            # except APIError:
-            #     await self._commit_file(upload_session)
 
         if upload_session.deferred_commit:
             file = await self.commit_file(upload_session)
@@ -411,6 +405,65 @@ class LargeFileUploadClient(OneDriveBaseClient):
             _LOGGER.debug("Hashes match")
 
         return file
+
+    async def _upload_last_chunk(self, upload_session: LargeFileUploadSession) -> dict:
+        """Upload the rest of the buffer, retrying temporary errors."""
+        retries = 0
+        while True:
+            try:
+                return await self._async_upload_chunk(
+                    upload_session.upload_url,
+                    self._start,
+                    self._start + self._buffer.length - 1,
+                    self._buffer.buffer,
+                )
+            except (ClientException, TimeoutError) as err:
+                _LOGGER.debug("Error during upload of last chunk: %r", err)
+                retries += 1
+                if retries > MAX_CHUNK_RETRIES:
+                    raise
+            except HttpRequestException as err:
+                _LOGGER.debug(
+                    "Error during upload of last chunk: %s: %s", err.status_code, err
+                )
+                retries += 1
+                if retries > MAX_CHUNK_RETRIES:
+                    raise
+                if err.status_code in (404, 416):
+                    # An earlier attempt can have completed the upload although
+                    # its response was lost
+                    if retries > 1 and (file := await self._get_uploaded_file()):
+                        return file
+                    if err.status_code == 404:
+                        raise UploadSessionExpired from err
+                    expected = await self._get_next_expected_ranges(upload_session)
+                    if expected.next_expected_range_start is None:
+                        raise
+                    await self._fix_range(expected.next_expected_range_start)
+                    continue
+                if err.status_code < 500:
+                    raise
+                if (
+                    self._upload_result.expiration_date_time
+                    and self._upload_result.expiration_date_time
+                    <= datetime.now(timezone.utc)
+                ):
+                    raise UploadSessionExpired from err
+            await asyncio.sleep(2**retries)
+
+    async def _get_uploaded_file(self) -> dict | None:
+        """Return the file if it is already stored with the uploaded content."""
+        try:
+            item = await self._request_json(
+                HttpMethod.GET,
+                f"{GRAPH_BASE_URL}/me/drive/items/{self._file.folder_path_id}:/{self._file.name}:",
+            )
+        except NotFoundError:
+            return None
+        hashes = item.get("file", {}).get("hashes", {})
+        if hashes.get("quickXorHash") != self._quick_xor_hash.base64():
+            return None
+        return item
 
     async def _async_upload_chunk(
         self, upload_url: str, start: int, end: int, chunk_data: bytearray | memoryview
