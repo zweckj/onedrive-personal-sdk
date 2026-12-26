@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from mashumaro import field_options
+from mashumaro.config import BaseConfig
 from mashumaro.mixins.json import DataClassJSONMixin
 
 from onedrive_personal_sdk.const import DriveState, DriveType
@@ -120,14 +121,20 @@ class ItemUpdate(DataClassJSONMixin):
 
     name: str | None = None
     description: str | None = None
-    parent_reference: ItemParentReference | None = None
+    # The other properties of a reference are read-only
+    parent_reference: ItemParentReference | None = field(
+        metadata=field_options(
+            alias="parentReference", serialize=lambda reference: {"id": reference.id}
+        ),
+        default=None,
+    )
 
-    def __post_serialize__(self, d: dict) -> dict:
-        d.pop("parent_reference")
-        if self.parent_reference is not None:
-            # The other properties of a reference are read-only
-            d["parentReference"] = {"id": self.parent_reference.id}
-        return {k: v for k, v in d.items() if v is not None}
+    class Config(BaseConfig):
+        """Serialize only the changed properties, with their name in the API."""
+
+        serialize_by_alias = True
+        omit_none = True
+
 
 @dataclass(kw_only=True)
 class DriveQuota(DataClassJSONMixin):
