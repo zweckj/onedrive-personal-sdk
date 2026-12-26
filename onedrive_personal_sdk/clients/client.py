@@ -3,7 +3,7 @@
 import logging
 from typing import Any
 
-from aiohttp import StreamReader, ClientTimeout
+from aiohttp import ClientTimeout
 
 from onedrive_personal_sdk.clients.base import OneDriveBaseClient
 from onedrive_personal_sdk.const import GRAPH_BASE_URL, ConflictBehavior, HttpMethod
@@ -12,6 +12,7 @@ from onedrive_personal_sdk.exceptions import (
     OneDriveException,
 )
 from onedrive_personal_sdk.models.items import AppRoot, File, Folder, ItemUpdate, Drive
+from onedrive_personal_sdk.util.stream import ResponseChunkIterator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -74,14 +75,20 @@ class OneDriveClient(OneDriveBaseClient):
 
     async def download_drive_item(
         self, path_or_id: str, timeout: ClientTimeout = ClientTimeout()
-    ) -> StreamReader:
-        """Download items in a drive."""
+    ) -> ResponseChunkIterator:
+        """Download an item in a drive.
+
+        Returns an async iterator over the body chunks that owns the response.
+        Iterate it or call ``read()`` to consume the body. If you stop reading
+        early, call ``close()``/``aclose()`` or use it as an async context manager,
+        otherwise the connection is not released until garbage collection.
+        """
         response = await self._request(
             HttpMethod.GET,
             f"{GRAPH_BASE_URL}/me/drive/items/{path_or_id}/content",
             timeout=timeout,
         )
-        return response.content
+        return ResponseChunkIterator(response)
 
     async def update_drive_item(
         self, path_or_id: str, data: ItemUpdate
