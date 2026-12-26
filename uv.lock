@@ -605,7 +605,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiohttp", specifier = ">=3.8.1" },
+    { name = "aiohttp", specifier = ">=3.10.0" },
     { name = "aiointercept", marker = "extra == 'dev'", specifier = "==1.0.0" },
     { name = "covdefaults", marker = "extra == 'dev'", specifier = "==2.3.0" },
     { name = "coverage", marker = "extra == 'dev'", specifier = "==7.6.7" },
