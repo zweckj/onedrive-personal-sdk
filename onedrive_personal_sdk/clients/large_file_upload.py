@@ -417,15 +417,19 @@ class LargeFileUploadClient(OneDriveBaseClient):
                     self._start + self._buffer.length - 1,
                     self._buffer.buffer,
                 )
-            except (ClientException, HttpRequestException, TimeoutError) as err:
+            except (ClientException, TimeoutError) as err:
+                _LOGGER.debug("Error during upload of last chunk: %r", err)
                 retries += 1
                 if retries > MAX_CHUNK_RETRIES:
                     raise
-                _LOGGER.debug("Error during upload of last chunk: %r", err)
-
-                if isinstance(err, HttpRequestException) and err.status_code < 500:
-                    if err.status_code not in (404, 416):
-                        raise
+            except HttpRequestException as err:
+                _LOGGER.debug(
+                    "Error during upload of last chunk: %s: %s", err.status_code, err
+                )
+                retries += 1
+                if retries > MAX_CHUNK_RETRIES:
+                    raise
+                if err.status_code in (404, 416):
                     # An earlier attempt can have completed the upload although
                     # its response was lost
                     if retries > 1 and (file := await self._get_uploaded_file()):
@@ -437,15 +441,15 @@ class LargeFileUploadClient(OneDriveBaseClient):
                         raise
                     await self._fix_range(expected.next_expected_range_start)
                     continue
-
+                if err.status_code < 500:
+                    raise
                 if (
-                    isinstance(err, HttpRequestException)
-                    and self._upload_result.expiration_date_time
+                    self._upload_result.expiration_date_time
                     and self._upload_result.expiration_date_time
                     <= datetime.now(timezone.utc)
                 ):
                     raise UploadSessionExpired from err
-                await asyncio.sleep(2**retries)
+            await asyncio.sleep(2**retries)
 
     async def _get_uploaded_file(self) -> dict | None:
         """Return the file if it is already stored with the uploaded content."""
