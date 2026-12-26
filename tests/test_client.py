@@ -17,7 +17,13 @@ from onedrive_personal_sdk.exceptions import (
     OneDriveException,
     TimeoutException,
 )
-from onedrive_personal_sdk.models.items import AppRoot, File, Folder, ItemUpdate
+from onedrive_personal_sdk.models.items import (
+    AppRoot,
+    File,
+    Folder,
+    ItemParentReference,
+    ItemUpdate,
+)
 
 from .common import drive_file, drive_folder, sent_json
 
@@ -169,6 +175,19 @@ async def test_update_item(mock_api: aiointercept, client: OneDriveClient) -> No
 
     assert item.name == "New name"
     assert sent_json(mock_api, "PATCH") == {"name": "New name"}
+
+
+async def test_move_item(mock_api: aiointercept, client: OneDriveClient) -> None:
+    """Test an item is moved to another folder."""
+    mock_api.patch(ITEM_URL, payload=drive_file(b""))
+    new_parent = ItemParentReference(id="folder-id", drive_id="drive-id")
+
+    item = await client.update_drive_item(
+        "item-id", ItemUpdate(parent_reference=new_parent)
+    )
+
+    assert item.parent_reference.id == "folder-id"
+    assert sent_json(mock_api, "PATCH") == {"parentReference": {"id": "folder-id"}}
 
 
 async def test_update_item_without_effect(
