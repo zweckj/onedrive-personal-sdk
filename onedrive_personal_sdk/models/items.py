@@ -123,6 +123,10 @@ class ItemUpdate(DataClassJSONMixin):
     parent_reference: ItemParentReference | None = None
 
     def __post_serialize__(self, d: dict) -> dict:
+        d.pop("parent_reference")
+        if self.parent_reference is not None:
+            # The other properties of a reference are read-only
+            d["parentReference"] = {"id": self.parent_reference.id}
         return {k: v for k, v in d.items() if v is not None}
 
 @dataclass(kw_only=True)
