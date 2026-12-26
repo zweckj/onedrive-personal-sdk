@@ -1,105 +1,81 @@
-"""Calculate the QuickXorHash of a given input."""
+"""Calculate the QuickXorHash of a given input.
+
+The hash is a 160 bit state. Byte i of the input is XORed into it at bit
+11 * i % 160, wrapping around at the end, and the digest is the state with the
+input length XORed into its last 8 bytes.
+"""
 
 from __future__ import annotations
 
-import struct
 import base64
 
 import numpy as np
+
+WIDTH_IN_BITS = 160
+SHIFT = 11
+MASK = (1 << WIDTH_IN_BITS) - 1
+
+# Bytes that are WIDTH_IN_BITS apart end up at the same bit, so the input can be
+# reduced to one row of that length. Longer rows are faster to reduce with numpy.
+ROW_SIZE = 32 * WIDTH_IN_BITS
+
+# The position in a reduced row that belongs to each bit of the state. Every 8th
+# bit comes first, so 20 consecutive bytes don't overlap in the state.
+LANE_ORDER = (
+    np.argsort(np.arange(WIDTH_IN_BITS) * SHIFT % WIDTH_IN_BITS)
+    .reshape(-1, 8)
+    .T.ravel()
+)
+
+
+def _rotate_left(value: int, bits: int) -> int:
+    """Rotate a 160 bit value."""
+    return ((value << bits) | (value >> (WIDTH_IN_BITS - bits))) & MASK
+
+
+def _reduce(content: np.ndarray, row_size: int) -> np.ndarray:
+    """XOR all rows of the content into one."""
+    return np.bitwise_xor.reduce(content.reshape(-1, row_size), axis=0)
 
 
 class QuickXorHash:
     """QuickXorHash implementation."""
 
-    bits_in_last_cell = 32
-    shift = 11
-    threshold = 600
-    witdth_in_bits = 160
-    block_size = 1
+    digest_size = WIDTH_IN_BITS // 8
 
-    def __init__(self):
-        self._data = [0] * ((self.witdth_in_bits - 1) // 64 + 1)
-        self._length_so_far = 0
-        self._shift_so_far = 0
-
-    @property
-    def digest_size(self) -> int:
-        """Get the size of the digest."""
-        return (self.witdth_in_bits - 1) // 8 + 1
+    def __init__(self) -> None:
+        self._state = 0
+        self._length = 0
 
     def update(self, data: bytes | bytearray | memoryview) -> None:
         """Update the hash with the given data."""
         if not data:
             return
 
-        data_len = len(data)
-        width = self.witdth_in_bits  # 160
-        current_shift = self._shift_so_far
-        iterations = min(data_len, width)
+        content = np.frombuffer(data, dtype=np.uint8)
+        rows_end = content.size - content.size % ROW_SIZE
+        lanes_end = content.size - content.size % WIDTH_IN_BITS
 
-        # Vectorized XOR reduction: collapse all bytes into 160 lanes
-        arr = np.frombuffer(data, dtype=np.uint8)
-        remainder = data_len % width
-        if remainder:
-            padded = np.zeros(data_len + (width - remainder), dtype=np.uint8)
-            padded[:data_len] = arr
-            arr = padded
-        xored = np.bitwise_xor.reduce(arr.reshape(-1, width), axis=0)
+        lanes = np.zeros(WIDTH_IN_BITS, dtype=np.uint8)
+        lanes[: content.size - lanes_end] = content[lanes_end:]
+        if lanes_end > rows_end:
+            lanes ^= _reduce(content[rows_end:lanes_end], WIDTH_IN_BITS)
+        if rows_end:
+            lanes ^= _reduce(_reduce(content[:rows_end], ROW_SIZE), WIDTH_IN_BITS)
 
-        # Scatter the 160 XOR'd bytes into the state (trivial loop)
-        vector_array_index = current_shift // 64
-        vector_offset = current_shift % 64
+        ordered = lanes[LANE_ORDER].tobytes()
+        value = 0
+        for bit in range(8):
+            group = ordered[bit * self.digest_size : (bit + 1) * self.digest_size]
+            value ^= _rotate_left(int.from_bytes(group, "little"), bit)
 
-        for i in range(iterations):
-            is_last_cell = vector_array_index == len(self._data) - 1
-            bits_in_vector_cell = self.bits_in_last_cell if is_last_cell else 64
-            byte_val = int(xored[i])
-
-            if vector_offset <= bits_in_vector_cell - 8:
-                self._data[vector_array_index] ^= byte_val << vector_offset
-            else:
-                index1 = vector_array_index
-                index2 = 0 if is_last_cell else vector_array_index + 1
-                low = bits_in_vector_cell - vector_offset
-                self._data[index1] ^= byte_val << vector_offset
-                self._data[index2] ^= byte_val >> low
-
-            vector_offset += self.shift
-            while vector_offset >= bits_in_vector_cell:
-                vector_array_index = 0 if is_last_cell else vector_array_index + 1
-                vector_offset -= bits_in_vector_cell
-
-        self._shift_so_far = (
-            self._shift_so_far + self.shift * (data_len % width)
-        ) % width
-        self._length_so_far += data_len
+        self._state ^= _rotate_left(value, SHIFT * self._length % WIDTH_IN_BITS)
+        self._length += content.size
 
     def digest(self) -> bytes:
         """Get the digest of the hash."""
-
-        # Ensure the buffer is large enough
-        rgb = bytearray((self.witdth_in_bits + 7) // 8)
-
-        for i in range(len(self._data) - 1):
-            struct.pack_into("<Q", rgb, i * 8, self._data[i] % (1 << 64))
-
-        # Ensure the buffer is large enough to accommodate the last element
-        last_index = (len(self._data) - 1) * 8
-        if last_index + 8 > len(rgb):
-            rgb.extend([0] * (last_index + 8 - len(rgb)))
-
-        struct.pack_into("<Q", rgb, last_index, self._data[-1] % (1 << 64))
-
-        length_bytes = struct.pack("<Q", self._length_so_far)
-        for i, byte in enumerate(length_bytes):
-            rgb[(self.witdth_in_bits // 8) - len(length_bytes) + i] ^= byte
-
-        # Ensure the buffer is large enough to accommodate the length bytes
-        if len(rgb) < (self.witdth_in_bits // 8):
-            rgb.extend([0] * ((self.witdth_in_bits // 8) - len(rgb)))
-
-        # only use 20 bytes
-        return bytes(rgb)[:20]
+        length = self._length << (WIDTH_IN_BITS - 64)
+        return (self._state ^ length).to_bytes(self.digest_size, "little")
 
     def hexdigest(self) -> str:
         """Get the hexdigest of the hash."""
