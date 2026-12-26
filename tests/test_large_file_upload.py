@@ -150,7 +150,7 @@ async def test_hash_mismatch(mock_api: aiointercept, upload: Upload) -> None:
         await upload()
 
 
-async def test_first_chunk_server_error(mock_api: aioresponses, upload: Upload) -> None:
+async def test_first_chunk_server_error(mock_api: aiointercept, upload: Upload) -> None:
     """Test the first chunk is sent again after a server error."""
     mock_api.post(CREATE_SESSION_URL, payload=upload_session())
     mock_api.put(UPLOAD_URL, status=500)
@@ -165,11 +165,11 @@ async def test_first_chunk_server_error(mock_api: aioresponses, upload: Upload) 
 
 
 async def test_first_chunk_lost_response(
-    mock_api: aioresponses, upload: Upload
+    mock_api: aiointercept, upload: Upload
 ) -> None:
     """Test the upload continues if the first chunk was stored."""
     mock_api.post(CREATE_SESSION_URL, payload=upload_session())
-    mock_api.put(UPLOAD_URL, exception=TimeoutError())
+    mock_api.put(UPLOAD_URL, status=504)
     mock_api.put(UPLOAD_URL, status=416)
     mock_api.get(UPLOAD_URL, payload=next_range(CHUNK))
     mock_api.put(UPLOAD_URL, payload=next_range(2 * CHUNK))
@@ -182,7 +182,7 @@ async def test_first_chunk_lost_response(
 
 
 async def test_first_chunk_session_expired(
-    mock_api: aioresponses, upload: Upload
+    mock_api: aiointercept, upload: Upload
 ) -> None:
     """Test an expired session is not retried."""
     mock_api.post(
