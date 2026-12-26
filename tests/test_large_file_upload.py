@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from aiohttp import ClientSession
-from aioresponses import aioresponses
+from aiointercept import aiointercept
 
 from onedrive_personal_sdk.clients.large_file_upload import (
     CHUNK_UNIT_SIZE,
@@ -57,20 +57,20 @@ def upload(request: pytest.FixtureRequest, session: ClientSession) -> Upload:
     return _upload
 
 
-def sent_ranges(mock_api: aioresponses) -> list[tuple[int, int]]:
+def sent_ranges(mock_api: aiointercept) -> list[tuple[int, int]]:
     """Return the start and exclusive end of every chunk that was sent."""
     ranges = []
-    for (method, _), calls in mock_api.requests.items():
-        if method != "PUT":
+    for _, request in mock_api.ordered_requests:
+        if request.method != "PUT":
             continue
-        for call in calls:
-            content_range = call.kwargs["headers"]["Content-Range"]
-            start, end = content_range.removeprefix("bytes ").split("/")[0].split("-")
-            ranges.append((int(start), int(end) + 1))
+        content_range = request.headers["Content-Range"]
+        start, end = content_range.removeprefix("bytes ").split("/")[0].split("-")
+        ranges.append((int(start), int(end) + 1))
+        assert request.captured_body == CONTENT[int(start) : int(end) + 1]
     return ranges
 
 
-async def test_upload(mock_api: aioresponses, upload: Upload) -> None:
+async def test_upload(mock_api: aiointercept, upload: Upload) -> None:
     """Test a file is uploaded in chunks."""
     mock_api.post(CREATE_SESSION_URL, payload=upload_session())
     mock_api.put(UPLOAD_URL, payload=next_range(CHUNK))
@@ -97,12 +97,12 @@ async def test_upload(mock_api: aioresponses, upload: Upload) -> None:
     ],
 )
 async def test_lost_response(
-    mock_api: aioresponses, upload: Upload, resume_at: int
+    mock_api: aiointercept, upload: Upload, resume_at: int
 ) -> None:
     """Test bytes that were stored although the response was lost are hashed."""
     mock_api.post(CREATE_SESSION_URL, payload=upload_session())
     mock_api.put(UPLOAD_URL, payload=next_range(CHUNK))
-    mock_api.put(UPLOAD_URL, exception=TimeoutError())
+    mock_api.put(UPLOAD_URL, status=504)
     mock_api.put(UPLOAD_URL, status=416)
     mock_api.get(UPLOAD_URL, payload=next_range(resume_at))
     mock_api.put(UPLOAD_URL, payload=next_range(resume_at + CHUNK))
@@ -119,7 +119,7 @@ async def test_lost_response(
     ]
 
 
-async def test_partially_stored_chunk(mock_api: aioresponses, upload: Upload) -> None:
+async def test_partially_stored_chunk(mock_api: aiointercept, upload: Upload) -> None:
     """Test bytes that have to be sent again are only hashed once."""
     resume_at = CHUNK + CHUNK_UNIT_SIZE
     mock_api.post(CREATE_SESSION_URL, payload=upload_session())
@@ -138,7 +138,7 @@ async def test_partially_stored_chunk(mock_api: aioresponses, upload: Upload) ->
     ]
 
 
-async def test_hash_mismatch(mock_api: aioresponses, upload: Upload) -> None:
+async def test_hash_mismatch(mock_api: aiointercept, upload: Upload) -> None:
     """Test a file that is corrupt on the server is detected."""
     mock_api.post(CREATE_SESSION_URL, payload=upload_session())
     mock_api.put(UPLOAD_URL, payload=next_range(CHUNK))
