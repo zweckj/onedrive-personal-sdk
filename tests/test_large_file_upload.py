@@ -1,153 +1,150 @@
 """Tests for the large file upload."""
 
-import re
-from collections.abc import AsyncIterator, Iterator
-from typing import Any
-from unittest.mock import AsyncMock, Mock, patch
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from aiohttp import ClientSession
+from aioresponses import aioresponses
 
 from onedrive_personal_sdk.clients.large_file_upload import (
     CHUNK_UNIT_SIZE,
     LargeFileUploadClient,
 )
-from onedrive_personal_sdk.const import HttpMethod
-from onedrive_personal_sdk.exceptions import HashMismatchError, HttpRequestException
+from onedrive_personal_sdk.const import GRAPH_BASE_URL
+from onedrive_personal_sdk.exceptions import HashMismatchError
+from onedrive_personal_sdk.models.items import File
 from onedrive_personal_sdk.models.upload import FileInfo
-from onedrive_personal_sdk.util.quick_xor_hash import QuickXorHash
 
-CHUNK_SIZE = 2 * CHUNK_UNIT_SIZE
-# four full chunks and a rest, without a pattern that repeats per chunk
-CONTENT = b"".join(i.to_bytes(4, "big") for i in range((4 * CHUNK_SIZE + 1000) // 4))
+from .common import UPLOAD_URL, drive_file, next_range, upload_session
 
+CREATE_SESSION_URL = (
+    f"{GRAPH_BASE_URL}/me/drive/items/folder-id:/backup.tar:/createUploadSession"
+)
+CHUNK = 2 * CHUNK_UNIT_SIZE
+SIZE = 3 * CHUNK + 1000
+# Doesn't repeat per chunk, so hashing the wrong bytes changes the hash
+CONTENT = b"".join(i.to_bytes(4, "big") for i in range(SIZE // 4))
 
-class FakeServer:
-    """An upload session that can lose responses and parts of chunks."""
-
-    def __init__(self) -> None:
-        self.received = bytearray()
-        self.puts: list[int] = []
-        # start of a chunk -> number of its bytes that are stored before the
-        # response is lost
-        self.lost_responses: dict[int, int] = {}
-        # start of a chunk -> number of its bytes that are stored, reported in a
-        # successful response
-        self.partial_chunks: dict[int, int] = {}
-        self.corrupt = False
-
-    async def request_json(
-        self, method: HttpMethod, url: str, authorize: bool = True, **kwargs: Any
-    ) -> dict[str, Any]:
-        """Handle a request of the client."""
-        if method is HttpMethod.POST:
-            return {
-                "uploadUrl": "https://upload",
-                "expirationDateTime": "2099-01-01T00:00:00Z",
-            }
-        if method is HttpMethod.GET:
-            return self._next_expected_ranges()
-
-        match = re.fullmatch(
-            r"bytes (\d+)-(\d+)/(\d+)", kwargs["headers"]["Content-Range"]
-        )
-        assert match is not None
-        start, end, size = map(int, match.groups())
-        data = bytes(kwargs["data"])
-        assert len(data) == end - start + 1
-        assert size == len(CONTENT)
-        self.puts.append(start)
-        if start != len(self.received):
-            raise HttpRequestException(416, "Range not satisfiable")
-
-        if start in self.lost_responses:
-            self.received += data[: self.lost_responses.pop(start)]
-            raise TimeoutError
-        self.received += data[: self.partial_chunks.pop(start, len(data))]
-        if len(self.received) < size:
-            return self._next_expected_ranges()
-        return self._file()
-
-    def _next_expected_ranges(self) -> dict[str, Any]:
-        return {
-            "expirationDateTime": "2099-01-01T00:00:00Z",
-            "nextExpectedRanges": [f"{len(self.received)}-"],
-        }
-
-    def _file(self) -> dict[str, Any]:
-        quick_xor_hash = QuickXorHash()
-        quick_xor_hash.update(b"corrupt" if self.corrupt else self.received)
-        return {
-            "id": "id",
-            "name": "backup.tar",
-            "size": len(self.received),
-            "parentReference": {"driveId": "drive", "id": "parent"},
-            "file": {"hashes": {"quickXorHash": quick_xor_hash.base64()}},
-        }
+Upload = Callable[[], Awaitable[File]]
 
 
-@pytest.fixture(name="server")
-def server_fixture() -> Iterator[FakeServer]:
-    """Send the requests of the client to a fake server, without retry delays."""
-    server = FakeServer()
-    with (
-        patch.object(
-            LargeFileUploadClient, "_request_json", side_effect=server.request_json
-        ),
-        patch(
-            "onedrive_personal_sdk.clients.large_file_upload.asyncio.sleep", AsyncMock()
-        ),
+@pytest.fixture(autouse=True)
+def no_retry_delay() -> Iterator[None]:
+    """Skip the delays between retries."""
+    with patch(
+        "onedrive_personal_sdk.clients.large_file_upload.asyncio.sleep", AsyncMock()
     ):
-        yield server
+        yield
 
 
-async def _upload(stream_chunk_size: int) -> None:
+@pytest.fixture(params=[100_000, SIZE], ids=["small_reads", "single_read"])
+def upload(request: pytest.FixtureRequest, session: ClientSession) -> Upload:
+    """Upload CONTENT, read from the source in small pieces or all at once."""
+
     async def content() -> AsyncIterator[bytes]:
-        for start in range(0, len(CONTENT), stream_chunk_size):
-            yield CONTENT[start : start + stream_chunk_size]
+        for start in range(0, SIZE, request.param):
+            yield CONTENT[start : start + request.param]
 
-    await LargeFileUploadClient.upload(
-        AsyncMock(return_value="token"),
-        FileInfo("backup.tar", len(CONTENT), "root", content()),
-        upload_chunk_size=CHUNK_SIZE,
-        session=Mock(),
-    )
+    async def _upload() -> File:
+        return await LargeFileUploadClient.upload(
+            AsyncMock(return_value="token"),
+            FileInfo("backup.tar", SIZE, "folder-id", content()),
+            upload_chunk_size=CHUNK,
+            session=session,
+        )
+
+    return _upload
 
 
-# one chunk is buffered at a time, or the whole file at once
-@pytest.mark.parametrize("stream_chunk_size", [100_000, len(CONTENT)])
-@pytest.mark.parametrize("start", [CHUNK_SIZE, 3 * CHUNK_SIZE])
-@pytest.mark.parametrize("stored", [0, CHUNK_UNIT_SIZE, CHUNK_SIZE])
-@pytest.mark.asyncio
+def sent_ranges(mock_api: aioresponses) -> list[tuple[int, int]]:
+    """Return the start and exclusive end of every chunk that was sent."""
+    ranges = []
+    for (method, _), calls in mock_api.requests.items():
+        if method != "PUT":
+            continue
+        for call in calls:
+            content_range = call.kwargs["headers"]["Content-Range"]
+            start, end = content_range.removeprefix("bytes ").split("/")[0].split("-")
+            ranges.append((int(start), int(end) + 1))
+    return ranges
+
+
+async def test_upload(mock_api: aioresponses, upload: Upload) -> None:
+    """Test a file is uploaded in chunks."""
+    mock_api.post(CREATE_SESSION_URL, payload=upload_session())
+    mock_api.put(UPLOAD_URL, payload=next_range(CHUNK))
+    mock_api.put(UPLOAD_URL, payload=next_range(2 * CHUNK))
+    mock_api.put(UPLOAD_URL, payload=next_range(3 * CHUNK))
+    mock_api.put(UPLOAD_URL, payload=drive_file(CONTENT))
+
+    file = await upload()
+
+    assert file.id == "file-id"
+    assert sent_ranges(mock_api) == [
+        (0, CHUNK),
+        (CHUNK, 2 * CHUNK),
+        (2 * CHUNK, 3 * CHUNK),
+        (3 * CHUNK, SIZE),
+    ]
+
+
+@pytest.mark.parametrize(
+    "resume_at",
+    [
+        pytest.param(CHUNK + CHUNK_UNIT_SIZE, id="part_stored"),
+        pytest.param(2 * CHUNK, id="all_stored"),
+    ],
+)
 async def test_lost_response(
-    server: FakeServer, stream_chunk_size: int, start: int, stored: int
+    mock_api: aioresponses, upload: Upload, resume_at: int
 ) -> None:
-    """Test bytes the server stored before the response was lost are hashed."""
-    server.lost_responses[start] = stored
+    """Test bytes that were stored although the response was lost are hashed."""
+    mock_api.post(CREATE_SESSION_URL, payload=upload_session())
+    mock_api.put(UPLOAD_URL, payload=next_range(CHUNK))
+    mock_api.put(UPLOAD_URL, exception=TimeoutError())
+    mock_api.put(UPLOAD_URL, status=416)
+    mock_api.get(UPLOAD_URL, payload=next_range(resume_at))
+    mock_api.put(UPLOAD_URL, payload=next_range(resume_at + CHUNK))
+    mock_api.put(UPLOAD_URL, payload=drive_file(CONTENT))
 
-    await _upload(stream_chunk_size)
+    await upload()
 
-    assert not server.lost_responses
-    assert server.received == CONTENT
-
-
-@pytest.mark.parametrize("stream_chunk_size", [100_000, len(CONTENT)])
-@pytest.mark.asyncio
-async def test_partially_stored_chunk(
-    server: FakeServer, stream_chunk_size: int
-) -> None:
-    """Test bytes that are sent again are only hashed once."""
-    server.partial_chunks[CHUNK_SIZE] = CHUNK_UNIT_SIZE
-
-    await _upload(stream_chunk_size)
-
-    assert server.puts[:3] == [0, CHUNK_SIZE, CHUNK_SIZE + CHUNK_UNIT_SIZE]
-    assert server.received == CONTENT
+    assert sent_ranges(mock_api) == [
+        (0, CHUNK),
+        (CHUNK, 2 * CHUNK),
+        (CHUNK, 2 * CHUNK),
+        (resume_at, resume_at + CHUNK),
+        (resume_at + CHUNK, SIZE),
+    ]
 
 
-@pytest.mark.asyncio
-async def test_hash_mismatch(server: FakeServer) -> None:
-    """Test a file that is corrupt on the server is still detected."""
-    server.corrupt = True
+async def test_partially_stored_chunk(mock_api: aioresponses, upload: Upload) -> None:
+    """Test bytes that have to be sent again are only hashed once."""
+    resume_at = CHUNK + CHUNK_UNIT_SIZE
+    mock_api.post(CREATE_SESSION_URL, payload=upload_session())
+    mock_api.put(UPLOAD_URL, payload=next_range(CHUNK))
+    mock_api.put(UPLOAD_URL, payload=next_range(resume_at))
+    mock_api.put(UPLOAD_URL, payload=next_range(resume_at + CHUNK))
+    mock_api.put(UPLOAD_URL, payload=drive_file(CONTENT))
+
+    await upload()
+
+    assert sent_ranges(mock_api) == [
+        (0, CHUNK),
+        (CHUNK, 2 * CHUNK),
+        (resume_at, resume_at + CHUNK),
+        (resume_at + CHUNK, SIZE),
+    ]
+
+
+async def test_hash_mismatch(mock_api: aioresponses, upload: Upload) -> None:
+    """Test a file that is corrupt on the server is detected."""
+    mock_api.post(CREATE_SESSION_URL, payload=upload_session())
+    mock_api.put(UPLOAD_URL, payload=next_range(CHUNK))
+    mock_api.put(UPLOAD_URL, payload=next_range(2 * CHUNK))
+    mock_api.put(UPLOAD_URL, payload=next_range(3 * CHUNK))
+    mock_api.put(UPLOAD_URL, payload=drive_file(b"corrupt"))
 
     with pytest.raises(HashMismatchError):
-        await _upload(100_000)
+        await upload()

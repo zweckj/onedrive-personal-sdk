@@ -37,3 +37,8 @@ dev = [
     "pytest-cov == 6.0.0",
     "aioresponses == 0.7.7",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
