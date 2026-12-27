@@ -1,6 +1,7 @@
 """Tests for the OneDrive client."""
 
 import logging
+import re
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -131,6 +132,25 @@ async def test_list_items(mock_api: aiointercept, client: OneDriveClient) -> Non
     items = await client.list_drive_items("root")
 
     assert [type(item) for item in items] == [Folder, File]
+
+
+@pytest.mark.parametrize(
+    "facet",
+    [
+        pytest.param({"package": {"type": "oneNote"}}, id="notebook"),
+        pytest.param({"remoteItem": {"id": "remote-id", "folder": {}}}, id="shared"),
+    ],
+)
+async def test_list_skips_other_items(
+    mock_api: aiointercept, client: OneDriveClient, facet: dict[str, Any]
+) -> None:
+    """Test an item that is neither a file nor a folder doesn't fail the listing."""
+    other_item = {"id": "other-id", "name": "other", **facet}
+    mock_api.get(CHILDREN_URL, payload={"value": [other_item, drive_folder()]})
+
+    items = await client.list_drive_items("root")
+
+    assert [item.id for item in items] == ["folder-id"]
 
 
 async def test_list_empty_folder(
@@ -383,3 +403,49 @@ async def test_query_is_not_logged(
 
     assert caplog.text.count(f"GET {CHILDREN_URL} - Status: 200") == 2
     assert "secret" not in caplog.text
+
+
+SPECIAL_NAME = "a#b?c %20.tar"
+# Raw paths of the requests, a # and ? would otherwise not be part of them
+SPECIAL_CHILD_PATH = "/v1.0/me/drive/items/root:/a%23b%3Fc%20%2520.tar:"
+
+
+def requested_paths(mock_api: aiointercept) -> list[str]:
+    """Return the paths of all requests, as they were sent."""
+    return [request.url.raw_path_qs for _, request in mock_api.ordered_requests]
+
+
+async def test_upload_file_with_special_name(
+    mock_api: aiointercept, client: OneDriveClient
+) -> None:
+    """Test the name of an uploaded file is encoded."""
+    mock_api.put(re.compile(".*"), payload=drive_file(b""))
+
+    await client.upload_file("root", SPECIAL_NAME, b"")
+
+    assert requested_paths(mock_api) == [f"{SPECIAL_CHILD_PATH}/content"]
+
+
+async def test_create_folder_with_special_name(
+    mock_api: aiointercept, client: OneDriveClient
+) -> None:
+    """Test the name is encoded in the URL, but not in the body."""
+    mock_api.get(re.compile(".*"), status=404)
+    mock_api.post(re.compile(".*"), status=201, payload=drive_folder())
+
+    await client.create_folder("root", SPECIAL_NAME)
+
+    assert requested_paths(mock_api)[0] == SPECIAL_CHILD_PATH
+    assert sent_json(mock_api, "POST")["name"] == SPECIAL_NAME
+
+
+@pytest.mark.parametrize("path", ["root:/a#b c.tar:", "root:/a%23b%20c.tar:"])
+async def test_special_path(
+    mock_api: aiointercept, client: OneDriveClient, path: str
+) -> None:
+    """Test a path is found, whether or not the caller encoded it."""
+    mock_api.get(re.compile(".*"), payload=drive_file(b""))
+
+    await client.get_drive_item(path)
+
+    assert requested_paths(mock_api) == ["/v1.0/me/drive/items/root:/a%23b%20c.tar:"]

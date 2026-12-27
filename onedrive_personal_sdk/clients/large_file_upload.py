@@ -13,8 +13,8 @@ from aiohttp.abc import AbstractStreamWriter
 from aiohttp.payload import BytesPayload
 from mashumaro.exceptions import MissingField
 
-from onedrive_personal_sdk.clients.base import OneDriveBaseClient
-from onedrive_personal_sdk.const import GRAPH_BASE_URL, ConflictBehavior, HttpMethod
+from onedrive_personal_sdk.clients.base import OneDriveBaseClient, item_url
+from onedrive_personal_sdk.const import ConflictBehavior, HttpMethod
 from onedrive_personal_sdk.exceptions import (
     ClientException,
     ExpectedRangeNotInBufferError,
@@ -260,7 +260,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
             "name": self._file.name,
         }
 
-        url = f"{GRAPH_BASE_URL}/me/drive/items/{self._file.folder_path_id}:/{self._file.name}:/createUploadSession"
+        url = f"{item_url(self._file.folder_path_id, self._file.name)}/createUploadSession"
         response = await self._request_json(HttpMethod.POST, url=url, json=content)
         upload_session = LargeFileUploadSession.from_dict(response)
         upload_session.deferred_commit = defer_commit
@@ -482,7 +482,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
         try:
             item = await self._request_json(
                 HttpMethod.GET,
-                f"{GRAPH_BASE_URL}/me/drive/items/{self._file.folder_path_id}:/{self._file.name}:",
+                item_url(self._file.folder_path_id, self._file.name),
             )
         except NotFoundError:
             return None
@@ -579,7 +579,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
             raise OneDriveException(f"Failed to commit file, status: {result.status}")
         result_json = await self._request_json(
             HttpMethod.GET,
-            f"{GRAPH_BASE_URL}/me/drive/items/{self._file.folder_path_id}:/{self._file.name}:",
+            item_url(self._file.folder_path_id, self._file.name),
         )
         return File.from_dict(result_json)
 

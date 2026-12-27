@@ -1,6 +1,7 @@
 """Tests for the large file upload."""
 
 import logging
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from itertools import count
 from typing import Any
@@ -694,3 +695,24 @@ async def test_lost_response_body_retried(
         await upload()
 
     assert sent_ranges(mock_api)[:3] == [(0, CHUNK), (0, CHUNK), (CHUNK, 2 * CHUNK)]
+
+
+async def test_special_name(mock_api: aiointercept, session: ClientSession) -> None:
+    """Test the name of the file is encoded in the URL, but not in the body."""
+    mock_api.post(re.compile(".*"), payload=upload_session())
+    mock_api.put(UPLOAD_URL, payload=drive_file(b"content"))
+
+    async def content() -> AsyncIterator[bytes]:
+        yield b"content"
+
+    await LargeFileUploadClient.upload(
+        AsyncMock(return_value="token"),
+        FileInfo("a#b?c.tar", 7, "folder-id", content()),
+        session=session,
+    )
+
+    create = mock_api.ordered_requests[0][1]
+    assert create.url.raw_path_qs == (
+        "/v1.0/me/drive/items/folder-id:/a%23b%3Fc.tar:/createUploadSession"
+    )
+    assert sent_json(mock_api, "POST")["name"] == "a#b?c.tar"
