@@ -146,12 +146,15 @@ class DriveQuota(DataClassJSONMixin):
     total: int
     used: int
 
+
 @dataclass(kw_only=True)
 class Drive(DataClassJSONMixin):
     """Drive data."""
 
     id: str
-    drive_type: DriveType = field(metadata=field_options(alias="driveType"), default=DriveType.PERSONAL)
+    drive_type: DriveType = field(
+        metadata=field_options(alias="driveType"), default=DriveType.PERSONAL
+    )
     name: str | None = None
     owner: IdentitySet | None = None
     quota: DriveQuota | None = None

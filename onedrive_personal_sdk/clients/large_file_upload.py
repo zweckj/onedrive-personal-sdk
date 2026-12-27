@@ -34,7 +34,7 @@ from onedrive_personal_sdk.models.upload import (
 from onedrive_personal_sdk.util.quick_xor_hash import QuickXorHash
 
 UPLOAD_CHUNK_SIZE = 16 * 320 * 1024  # 5.2MB
-MAX_CHUNK_RETRIES = 6 # Maximum retries per chunk
+MAX_CHUNK_RETRIES = 6  # Maximum retries per chunk
 CHUNK_UNIT_SIZE = 320 * 1024  # 320kB - OneDrive requires chunks to be multiples of this
 # Below this, the fixed per-request overhead dominates and the measured speed
 # drops, which would shrink the chunks further on every adjustment
@@ -308,8 +308,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
                 ):  # Loop in case the buffer is larger than chunk size
                     current_chunk_size = self._upload_chunk_size
                     chunk_view = memoryview(self._buffer.buffer)[
-                        total_uploaded_bytes : total_uploaded_bytes
-                        + current_chunk_size
+                        total_uploaded_bytes : total_uploaded_bytes + current_chunk_size
                     ]
                     try:
                         chunk_result = await self._async_upload_chunk(
@@ -649,7 +648,9 @@ class LargeFileUploadClient(OneDriveBaseClient):
         _LOGGER.debug("Fixing range to %s", expected_start)
         # the server already has the bytes that are dropped from the buffer
         self._hash_until(expected_start)
-        self._buffer.buffer = self._buffer.buffer[(expected_start - self._buffer.start_byte):]
+        self._buffer.buffer = self._buffer.buffer[
+            (expected_start - self._buffer.start_byte) :
+        ]
         self._buffer.start_byte = expected_start
         self._start = expected_start
 
