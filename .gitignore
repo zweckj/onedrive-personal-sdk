@@ -175,7 +175,7 @@ cython_debug/
 
 secrets.yaml
 run.py
+verify_*.py
 .venv
 .mypy_cache
-onedrive_personal_sdk/__pycache__/*
 testfiles/*
