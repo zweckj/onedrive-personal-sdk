@@ -4,11 +4,11 @@ import logging
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from aiohttp import ClientError, ClientResponse, ClientSession
 
-from onedrive_personal_sdk.const import HttpMethod
+from onedrive_personal_sdk.const import GRAPH_BASE_URL, HttpMethod
 from onedrive_personal_sdk.exceptions import (
     AuthenticationError,
     ClientException,
@@ -29,6 +29,16 @@ def _wrap_errors() -> Iterator[None]:
         raise TimeoutException from err
     except ClientError as err:
         raise ClientException from err
+
+
+def item_url(path_or_id: str, name: str | None = None) -> str:
+    """Return the URL of an item, or of the child with a name.
+
+    A path may already be encoded, so only a # is, which would end the URL. A
+    name is taken literally.
+    """
+    url = f"{GRAPH_BASE_URL}/me/drive/items/{path_or_id.replace('#', '%23')}"
+    return url if name is None else f"{url}:/{quote(name)}:"
 
 
 class OneDriveBaseClient:
