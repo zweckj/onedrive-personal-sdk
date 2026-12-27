@@ -22,7 +22,7 @@ TRANSFER_TIMEOUT = ClientTimeout(total=None, sock_connect=30, sock_read=120)
 class OneDriveClient(OneDriveBaseClient):
     """OneDrive API client."""
 
-    def _dict_to_item(self, item: dict) -> File | Folder:
+    def _dict_to_item(self, item: dict[str, Any]) -> File | Folder:
         if "folder" in item:
             return Folder.from_dict(item)
         if "file" in item:

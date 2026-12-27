@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from mashumaro import field_options
 from mashumaro.config import BaseConfig
@@ -60,8 +61,8 @@ class File(Item):
     mime_type: str | None = None
 
     @classmethod
-    def __pre_deserialize__(cls, d: dict) -> dict:
-        file: dict = d.get("file", {})
+    def __pre_deserialize__(cls, d: dict[str, Any]) -> dict[str, Any]:
+        file: dict[str, Any] = d.get("file", {})
         d["hashes"] = file.get("hashes", {})
         d["mime_type"] = file.get("mimeType", None)
         return d
@@ -74,8 +75,8 @@ class Folder(Item):
     child_count: int | None = None
 
     @classmethod
-    def __pre_deserialize__(cls, d: dict) -> dict:
-        folder: dict = d.get("folder", {})
+    def __pre_deserialize__(cls, d: dict[str, Any]) -> dict[str, Any]:
+        folder: dict[str, Any] = d.get("folder", {})
         d["child_count"] = folder.get("childCount", None)
         return d
 

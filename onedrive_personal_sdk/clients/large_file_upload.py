@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from datetime import datetime, timezone
+from typing import Any
 
 from aiohttp import ClientSession, ClientTimeout
 from aiohttp.abc import AbstractStreamWriter
@@ -450,7 +451,9 @@ class LargeFileUploadClient(OneDriveBaseClient):
 
         return file
 
-    async def _upload_last_chunk(self, upload_session: LargeFileUploadSession) -> dict:
+    async def _upload_last_chunk(
+        self, upload_session: LargeFileUploadSession
+    ) -> dict[str, Any]:
         """Upload the rest of the buffer, retrying temporary errors."""
         retries = 0
         while True:
@@ -496,7 +499,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
                     raise UploadSessionExpired from err
                 await asyncio.sleep(_retry_delay(err, retries))
 
-    async def _get_uploaded_file(self) -> dict | None:
+    async def _get_uploaded_file(self) -> dict[str, Any] | None:
         """Return the file if it is already stored with the uploaded content."""
         try:
             item = await self._request_json(
@@ -512,7 +515,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
 
     async def _async_upload_chunk(
         self, upload_url: str, start: int, end: int, chunk_data: bytearray | memoryview
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Upload a part to the session."""
 
         headers: dict[str, str] = {}

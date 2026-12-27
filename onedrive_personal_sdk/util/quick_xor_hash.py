@@ -35,7 +35,8 @@ def _rotate_left(value: int, bits: int) -> int:
 
 def _reduce(content: np.ndarray, row_size: int) -> np.ndarray:
     """XOR all rows of the content into one."""
-    return np.bitwise_xor.reduce(content.reshape(-1, row_size), axis=0)
+    result: np.ndarray = np.bitwise_xor.reduce(content.reshape(-1, row_size), axis=0)
+    return result
 
 
 class QuickXorHash:
