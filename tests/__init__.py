@@ -1,1 +1,1 @@
-"""Tests for the OneDrive personal SDK."""
+"""Tests for aioonedrive."""

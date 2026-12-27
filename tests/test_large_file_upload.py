@@ -14,14 +14,14 @@ from aiohttp import ClientPayloadError, ClientResponse, ClientSession
 from aiohttp.http_writer import StreamWriter
 from aiointercept import aiointercept
 
-from onedrive_personal_sdk.clients.large_file_upload import (
+from aioonedrive.clients.large_file_upload import (
     CHUNK_UNIT_SIZE,
     MAX_CHUNK_RETRIES,
     MAX_CHUNK_SIZE,
     LargeFileUploadClient,
 )
-from onedrive_personal_sdk.const import GRAPH_BASE_URL, ConflictBehavior
-from onedrive_personal_sdk.exceptions import (
+from aioonedrive.const import GRAPH_BASE_URL, ConflictBehavior
+from aioonedrive.exceptions import (
     ClientException,
     ExpectedRangeNotInBufferError,
     HashMismatchError,
@@ -29,8 +29,8 @@ from onedrive_personal_sdk.exceptions import (
     OneDriveException,
     UploadSessionExpired,
 )
-from onedrive_personal_sdk.models.items import File
-from onedrive_personal_sdk.models.upload import FileInfo
+from aioonedrive.models.items import File
+from aioonedrive.models.upload import FileInfo
 
 from .common import UPLOAD_URL, drive_file, next_range, sent_json, upload_session
 
@@ -50,7 +50,7 @@ Upload = Callable[..., Awaitable[File]]
 def retry_delay() -> Iterator[AsyncMock]:
     """Skip the delays between retries."""
     with patch(
-        "onedrive_personal_sdk.clients.large_file_upload.asyncio.sleep", AsyncMock()
+        "aioonedrive.clients.large_file_upload.asyncio.sleep", AsyncMock()
     ) as sleep:
         yield sleep
 
@@ -355,9 +355,7 @@ async def test_chunks_are_written_in_pieces(
     accept_upload(mock_api, CHUNK, 2 * CHUNK, 3 * CHUNK)
 
     with (
-        patch(
-            "onedrive_personal_sdk.clients.large_file_upload.UPLOAD_WRITE_SIZE", 100_000
-        ),
+        patch("aioonedrive.clients.large_file_upload.UPLOAD_WRITE_SIZE", 100_000),
         patch.object(
             StreamWriter, "write", autospec=True, side_effect=StreamWriter.write
         ) as write,
@@ -659,7 +657,7 @@ async def test_smart_chunk_size(
     accept_upload(mock_api, *ends)
 
     with patch(
-        "onedrive_personal_sdk.clients.large_file_upload.time",
+        "aioonedrive.clients.large_file_upload.time",
         Mock(monotonic=Mock(side_effect=count(step=chunk_duration))),
     ):
         await upload(
@@ -699,7 +697,7 @@ async def test_upload_url_is_not_logged(
     mock_api: aiointercept, upload: Upload, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Test the log doesn't have the upload URL, which is already authenticated."""
-    caplog.set_level(logging.DEBUG, "onedrive_personal_sdk")
+    caplog.set_level(logging.DEBUG, "aioonedrive")
     accept_upload(mock_api, CHUNK, 2 * CHUNK, 3 * CHUNK)
 
     await upload()

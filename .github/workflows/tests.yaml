@@ -37,7 +37,7 @@ jobs:
       - name: Test
         run: >
           uv run --locked --extra dev pytest -q
-          --cov=onedrive_personal_sdk --cov-branch
+          --cov=aioonedrive --cov-branch
           --cov-report=term-missing --cov-report=xml
 
       - name: Upload coverage to Codecov

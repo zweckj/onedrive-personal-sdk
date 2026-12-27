@@ -14,9 +14,9 @@ from aiohttp import (
 )
 from aiointercept import aiointercept
 
-from onedrive_personal_sdk import OneDriveClient
-from onedrive_personal_sdk.const import GRAPH_BASE_URL, DriveState, DriveType
-from onedrive_personal_sdk.exceptions import (
+from aioonedrive import OneDriveClient
+from aioonedrive.const import GRAPH_BASE_URL, DriveState, DriveType
+from aioonedrive.exceptions import (
     AuthenticationError,
     ClientException,
     HttpRequestException,
@@ -24,7 +24,7 @@ from onedrive_personal_sdk.exceptions import (
     OneDriveException,
     TimeoutException,
 )
-from onedrive_personal_sdk.models.items import (
+from aioonedrive.models.items import (
     AppRoot,
     File,
     Folder,
@@ -374,7 +374,7 @@ async def test_request_details_are_logged(
     mock_api: aiointercept, client: OneDriveClient, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Test the log has the details Microsoft needs to look into a request."""
-    caplog.set_level(logging.DEBUG, "onedrive_personal_sdk")
+    caplog.set_level(logging.DEBUG, "aioonedrive")
     date = "Mon, 01 Jan 2024 00:00:00 GMT"
     mock_api.get(
         ITEM_URL,
@@ -394,7 +394,7 @@ async def test_query_is_not_logged(
     mock_api: aiointercept, client: OneDriveClient, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Test the log has the path of a request, but not its query."""
-    caplog.set_level(logging.DEBUG, "onedrive_personal_sdk")
+    caplog.set_level(logging.DEBUG, "aioonedrive")
     next_url = f"{CHILDREN_URL}?$skiptoken=secret"
     mock_api.get(CHILDREN_URL, payload={"value": [], "@odata.nextLink": next_url})
     mock_api.get(next_url, payload={"value": []})

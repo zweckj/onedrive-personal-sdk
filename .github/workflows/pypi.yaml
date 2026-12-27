@@ -36,8 +36,8 @@ jobs:
             echo "::error::Release $TAG doesn't match version $version in pyproject.toml"
             exit 1
           fi
-          if curl -sf -o /dev/null "https://pypi.org/pypi/onedrive-personal-sdk/$version/json"; then
-            echo "::error::onedrive-personal-sdk $version is already on PyPI, bump the version"
+          if curl -sf -o /dev/null "https://pypi.org/pypi/aioonedrive/$version/json"; then
+            echo "::error::aioonedrive $version is already on PyPI, bump the version"
             exit 1
           fi
 

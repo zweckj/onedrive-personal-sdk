@@ -9,7 +9,7 @@ from mashumaro import field_options
 from mashumaro.config import BaseConfig
 from mashumaro.mixins.json import DataClassJSONMixin
 
-from onedrive_personal_sdk.const import DriveState, DriveType
+from aioonedrive.const import DriveState, DriveType
 
 
 @dataclass(kw_only=True)

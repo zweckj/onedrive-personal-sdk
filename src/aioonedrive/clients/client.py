@@ -5,14 +5,14 @@ from typing import Any
 
 from aiohttp import ClientTimeout
 
-from onedrive_personal_sdk.clients.base import OneDriveBaseClient, item_url
-from onedrive_personal_sdk.const import GRAPH_BASE_URL, ConflictBehavior, HttpMethod
-from onedrive_personal_sdk.exceptions import (
+from aioonedrive.clients.base import OneDriveBaseClient, item_url
+from aioonedrive.const import GRAPH_BASE_URL, ConflictBehavior, HttpMethod
+from aioonedrive.exceptions import (
     NotFoundError,
     OneDriveException,
 )
-from onedrive_personal_sdk.models.items import AppRoot, File, Folder, ItemUpdate, Drive
-from onedrive_personal_sdk.util.stream import ResponseChunkIterator
+from aioonedrive.models.items import AppRoot, File, Folder, ItemUpdate, Drive
+from aioonedrive.util.stream import ResponseChunkIterator
 
 _LOGGER = logging.getLogger(__name__)
 

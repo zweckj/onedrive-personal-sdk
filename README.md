@@ -1,9 +1,11 @@
-# OneDrive Personal SDK
+# aioonedrive
 
-[![Tests](https://github.com/zweckj/onedrive-personal-sdk/actions/workflows/tests.yaml/badge.svg)](https://github.com/zweckj/onedrive-personal-sdk/actions/workflows/tests.yaml)
-[![codecov](https://codecov.io/gh/zweckj/onedrive-personal-sdk/graph/badge.svg)](https://codecov.io/gh/zweckj/onedrive-personal-sdk)
+[![Tests](https://github.com/zweckj/aioonedrive/actions/workflows/tests.yaml/badge.svg)](https://github.com/zweckj/aioonedrive/actions/workflows/tests.yaml)
+[![codecov](https://codecov.io/gh/zweckj/aioonedrive/graph/badge.svg)](https://codecov.io/gh/zweckj/aioonedrive)
 
-OneDrive Personal SDK is a Python library for interacting with a personal OneDrive through the Graph API.
+aioonedrive is an async Python library for the files in a OneDrive, through the Microsoft Graph API.
+
+It was called `onedrive-personal-sdk` before version 0.3.0. To switch, install `aioonedrive` and import from `aioonedrive` instead of `onedrive_personal_sdk`.
 
 # Usage
 
@@ -36,7 +38,7 @@ async def get_access_token() -> str:
 To create a client you need to provide a function to retrieve an access token.
 
 ```python
-from onedrive_personal_sdk import OneDriveClient
+from aioonedrive import OneDriveClient
 
 client = OneDriveClient(get_access_token)
 
@@ -121,8 +123,8 @@ Larger files (and small files as well) can be uploaded with a `LargeFileUploadCl
 
 ```python
 import os
-from onedrive_personal_sdk import LargeFileUploadClient
-from onedrive_personal_sdk.models.upload import FileInfo
+from aioonedrive import LargeFileUploadClient
+from aioonedrive.models.upload import FileInfo
 
 filename = "testfile.txt"
 size = os.path.getsize(filename)
