@@ -50,3 +50,31 @@ jobs:
           # required for a global upload token
           slug: ${{ github.repository }}
           token: ${{ secrets.CODECOV_TOKEN }}
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Install dependencies
+        run: uv sync --locked --extra dev
+
+      - name: Check types
+        run: uv run --locked --extra dev mypy
+
+      - name: Check code
+        run: uv run --locked --extra dev ruff check
+
+      - name: Check formatting
+        run: uv run --locked --extra dev ruff format --check

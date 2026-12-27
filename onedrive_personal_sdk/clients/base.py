@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from types import TracebackType
-from typing import Self
+from typing import Any, Self
 from urllib.parse import quote, urlsplit
 
 from aiohttp import ClientError, ClientResponse, ClientSession
@@ -87,7 +87,7 @@ class OneDriveBaseClient:
         await self.close()
 
     async def _request(
-        self, method: HttpMethod, url: str, authorize: bool = True, **kwargs
+        self, method: HttpMethod, url: str, authorize: bool = True, **kwargs: Any
     ) -> ClientResponse:
         """Make a request to the API."""
         headers = kwargs.pop("headers", {})
@@ -138,15 +138,16 @@ class OneDriveBaseClient:
         url: str,
         authorize: bool = True,
         content_type: str | None = "application/json",
-        **kwargs,
-    ) -> dict:
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         """Make a request to the API and get json."""
         response = await self._request(method, url, authorize, **kwargs)
         return await self._read_json(response, content_type)
 
     async def _read_json(
         self, response: ClientResponse, content_type: str | None = "application/json"
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Read the json of a response."""
         with _wrap_errors():
-            return await response.json(content_type=content_type)
+            result: dict[str, Any] = await response.json(content_type=content_type)
+        return result
