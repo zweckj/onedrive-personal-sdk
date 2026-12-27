@@ -840,7 +840,7 @@ wheels = [
 [[package]]
 name = "onedrive-personal-sdk"
 version = "0.3.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
     { name = "mashumaro" },
