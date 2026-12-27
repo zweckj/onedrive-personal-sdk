@@ -1,5 +1,8 @@
 # OneDrive Personal SDK
 
+[![Tests](https://github.com/zweckj/onedrive-personal-sdk/actions/workflows/tests.yaml/badge.svg)](https://github.com/zweckj/onedrive-personal-sdk/actions/workflows/tests.yaml)
+[![codecov](https://codecov.io/gh/zweckj/onedrive-personal-sdk/graph/badge.svg)](https://codecov.io/gh/zweckj/onedrive-personal-sdk)
+
 OneDrive Personal SDK is a Python library for interacting with a personal OneDrive through the Graph API.
 
 # Usage

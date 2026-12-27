@@ -9,6 +9,8 @@ from contextlib import suppress
 from datetime import datetime, timezone
 
 from aiohttp import ClientSession
+from aiohttp.abc import AbstractStreamWriter
+from aiohttp.payload import BytesPayload
 from mashumaro.exceptions import MissingField
 
 from onedrive_personal_sdk.clients.base import OneDriveBaseClient
@@ -18,6 +20,7 @@ from onedrive_personal_sdk.exceptions import (
     ExpectedRangeNotInBufferError,
     HashMismatchError,
     HttpRequestException,
+    NotFoundError,
     OneDriveException,
     UploadSessionExpired,
 )
@@ -42,7 +45,30 @@ TARGET_CHUNK_DURATION = 5.0  # Target duration per chunk in seconds
 # single slow or fast request can't swing it from one extreme to the other
 MAX_CHUNK_SIZE_FACTOR = 2
 
+# Chunks are handed to the connection in pieces of this size
+UPLOAD_WRITE_SIZE = 1024 * 1024
+
 _LOGGER = logging.getLogger(__name__)
+
+
+class _ChunkPayload(BytesPayload):
+    """Write a chunk in pieces, waiting for the connection in between.
+
+    As one block, it would be encrypted at once, which blocks the event loop and
+    keeps an encrypted copy of the whole chunk in memory.
+    """
+
+    async def write(self, writer: AbstractStreamWriter) -> None:
+        """Write the whole chunk."""
+        await self.write_with_length(writer, None)
+
+    async def write_with_length(
+        self, writer: AbstractStreamWriter, content_length: int | None
+    ) -> None:
+        """Write the chunk up to the given length."""
+        chunk = memoryview(self._value)[:content_length]
+        for start in range(0, len(chunk), UPLOAD_WRITE_SIZE):
+            await writer.write(chunk[start : start + UPLOAD_WRITE_SIZE])
 
 
 class _StreamPrefetcher:
@@ -142,9 +168,9 @@ class LargeFileUploadClient(OneDriveBaseClient):
 
         self._start = 0
         self._buffer = UploadBuffer()
-        self._upload_result = LargeFileChunkUploadResult(
-            datetime.now(timezone.utc), ["0-"]
-        )
+        self._quick_xor_hash = QuickXorHash()
+        self._hashed_until = 0
+        self._upload_result = LargeFileChunkUploadResult(next_expected_ranges=["0-"])
 
     @classmethod
     async def upload(
@@ -246,8 +272,8 @@ class LargeFileUploadClient(OneDriveBaseClient):
     ) -> File:
         """Upload the file to the session."""
 
+        self._upload_result.expiration_date_time = upload_session.expiration_date_time
         retries = 0
-        quick_xor_hash = QuickXorHash()
         result = {}
         total_uploaded_bytes = 0
         total_progress_bytes = 0
@@ -346,7 +372,6 @@ class LargeFileUploadClient(OneDriveBaseClient):
                         await asyncio.sleep(2**retries)
                         continue
                     else:
-                        quick_xor_hash.update(chunk_view)
                         if "file" in chunk_result:  # last chunk, no more ranges
                             result = chunk_result
                         else:
@@ -361,6 +386,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
                         chunk_view.release()
                     retries = 0
                     self._start += current_chunk_size
+                    self._hash_until(self._start)
                     total_uploaded_bytes += current_chunk_size
                     total_progress_bytes += current_chunk_size
                     if self._progress_callback:
@@ -375,26 +401,20 @@ class LargeFileUploadClient(OneDriveBaseClient):
                         total_uploaded_bytes = 0
                         continue
 
-                self._buffer.buffer = self._buffer.buffer[total_uploaded_bytes:]
-                self._buffer.start_byte = self._start
+                if total_uploaded_bytes:  # don't copy an unchanged buffer
+                    self._buffer.buffer = self._buffer.buffer[total_uploaded_bytes:]
+                    self._buffer.start_byte = self._start
 
         # upload the remaining bytes
         if self._buffer.buffer:
             _LOGGER.debug("Last chunk")
-            quick_xor_hash.update(self._buffer.buffer)
-            # try:
-            result = await self._async_upload_chunk(
-                upload_session.upload_url,
-                self._start,
-                self._start + self._buffer.length - 1,
-                self._buffer.buffer,
-            )
+            self._hash_until(self._start + self._buffer.length)
+            last_chunk_size = self._buffer.length
+            result = await self._upload_last_chunk(upload_session)
             self._start += self._buffer.length
-            total_progress_bytes += self._buffer.length
+            total_progress_bytes += last_chunk_size
             if self._progress_callback:
                 self._progress_callback(total_progress_bytes)
-            # except APIError:
-            #     await self._commit_file(upload_session)
 
         if upload_session.deferred_commit:
             file = await self.commit_file(upload_session)
@@ -402,13 +422,74 @@ class LargeFileUploadClient(OneDriveBaseClient):
             file = File.from_dict(result)
 
         if validate_hash:
-            if file.hashes.quick_xor_hash != (hash_b64 := quick_xor_hash.base64()):
+            if file.hashes.quick_xor_hash != (
+                hash_b64 := self._quick_xor_hash.base64()
+            ):
                 raise HashMismatchError(
                     f"Hash mismatch for {self._file.name}: Online:{file.hashes.quick_xor_hash} != Calculated: {hash_b64}"
                 )
             _LOGGER.debug("Hashes match")
 
         return file
+
+    async def _upload_last_chunk(self, upload_session: LargeFileUploadSession) -> dict:
+        """Upload the rest of the buffer, retrying temporary errors."""
+        retries = 0
+        while True:
+            try:
+                return await self._async_upload_chunk(
+                    upload_session.upload_url,
+                    self._start,
+                    self._start + self._buffer.length - 1,
+                    self._buffer.buffer,
+                )
+            except (ClientException, TimeoutError) as err:
+                _LOGGER.debug("Error during upload of last chunk: %r", err)
+                retries += 1
+                if retries > MAX_CHUNK_RETRIES:
+                    raise
+            except HttpRequestException as err:
+                _LOGGER.debug(
+                    "Error during upload of last chunk: %s: %s", err.status_code, err
+                )
+                retries += 1
+                if retries > MAX_CHUNK_RETRIES:
+                    raise
+                if err.status_code in (404, 416):
+                    # An earlier attempt can have completed the upload although
+                    # its response was lost
+                    if retries > 1 and (file := await self._get_uploaded_file()):
+                        return file
+                    if err.status_code == 404:
+                        raise UploadSessionExpired from err
+                    expected = await self._get_next_expected_ranges(upload_session)
+                    if expected.next_expected_range_start is None:
+                        raise
+                    await self._fix_range(expected.next_expected_range_start)
+                    continue
+                if err.status_code < 500:
+                    raise
+                if (
+                    self._upload_result.expiration_date_time
+                    and self._upload_result.expiration_date_time
+                    <= datetime.now(timezone.utc)
+                ):
+                    raise UploadSessionExpired from err
+            await asyncio.sleep(2**retries)
+
+    async def _get_uploaded_file(self) -> dict | None:
+        """Return the file if it is already stored with the uploaded content."""
+        try:
+            item = await self._request_json(
+                HttpMethod.GET,
+                f"{GRAPH_BASE_URL}/me/drive/items/{self._file.folder_path_id}:/{self._file.name}:",
+            )
+        except NotFoundError:
+            return None
+        hashes = item.get("file", {}).get("hashes", {})
+        if hashes.get("quickXorHash") != self._quick_xor_hash.base64():
+            return None
+        return item
 
     async def _async_upload_chunk(
         self, upload_url: str, start: int, end: int, chunk_data: bytearray | memoryview
@@ -427,7 +508,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
             url=upload_url,
             authorize=False,
             headers=headers,
-            data=chunk_data,
+            data=_ChunkPayload(chunk_data),
         )
         chunk_duration = time.monotonic() - chunk_start_time
 
@@ -502,6 +583,19 @@ class LargeFileUploadClient(OneDriveBaseClient):
         )
         return File.from_dict(result_json)
 
+    def _hash_until(self, end: int) -> None:
+        """Hash the buffered bytes up to a file position, each byte only once."""
+        if end <= self._hashed_until:
+            return
+        with memoryview(self._buffer.buffer) as buffer:
+            self._quick_xor_hash.update(
+                buffer[
+                    self._hashed_until - self._buffer.start_byte : end
+                    - self._buffer.start_byte
+                ]
+            )
+        self._hashed_until = end
+
     async def _fix_range(self, expected_start: int | None) -> None:
         """Move the buffer to the expected range."""
         if expected_start is None:
@@ -516,6 +610,8 @@ class LargeFileUploadClient(OneDriveBaseClient):
         ):
             raise ExpectedRangeNotInBufferError(expected_start=expected_start)
         _LOGGER.debug("Fixing range to %s", expected_start)
+        # the server already has the bytes that are dropped from the buffer
+        self._hash_until(expected_start)
         self._buffer.buffer = self._buffer.buffer[(expected_start - self._buffer.start_byte):]
         self._buffer.start_byte = expected_start
         self._start = expected_start
