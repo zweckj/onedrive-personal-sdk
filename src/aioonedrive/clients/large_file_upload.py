@@ -14,9 +14,9 @@ from aiohttp.abc import AbstractStreamWriter
 from aiohttp.payload import BytesPayload
 from mashumaro.exceptions import MissingField
 
-from onedrive_personal_sdk.clients.base import OneDriveBaseClient, item_url
-from onedrive_personal_sdk.const import ConflictBehavior, HttpMethod
-from onedrive_personal_sdk.exceptions import (
+from aioonedrive.clients.base import OneDriveBaseClient, item_url
+from aioonedrive.const import ConflictBehavior, HttpMethod
+from aioonedrive.exceptions import (
     ClientException,
     ExpectedRangeNotInBufferError,
     HashMismatchError,
@@ -25,14 +25,14 @@ from onedrive_personal_sdk.exceptions import (
     OneDriveException,
     UploadSessionExpired,
 )
-from onedrive_personal_sdk.models.items import File
-from onedrive_personal_sdk.models.upload import (
+from aioonedrive.models.items import File
+from aioonedrive.models.upload import (
     FileInfo,
     LargeFileChunkUploadResult,
     LargeFileUploadSession,
     UploadBuffer,
 )
-from onedrive_personal_sdk.util.quick_xor_hash import QuickXorHash
+from aioonedrive.util.quick_xor_hash import QuickXorHash
 
 UPLOAD_CHUNK_SIZE = 16 * 320 * 1024  # 5.2MB
 MAX_CHUNK_RETRIES = 6  # Maximum retries per chunk

@@ -11,8 +11,8 @@ from urllib.parse import quote, urlsplit
 
 from aiohttp import ClientError, ClientResponse, ClientSession
 
-from onedrive_personal_sdk.const import GRAPH_BASE_URL, HttpMethod
-from onedrive_personal_sdk.exceptions import (
+from aioonedrive.const import GRAPH_BASE_URL, HttpMethod
+from aioonedrive.exceptions import (
     AuthenticationError,
     ClientException,
     HttpRequestException,

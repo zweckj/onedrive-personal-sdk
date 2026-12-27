@@ -4,7 +4,7 @@ import base64
 
 import pytest
 
-from onedrive_personal_sdk.util.quick_xor_hash import QuickXorHash
+from aioonedrive.util.quick_xor_hash import QuickXorHash
 
 # Two rows of 5120 bytes, two of 160 bytes and a rest
 LONG_CONTENT = b"".join(i.to_bytes(2, "big") for i in range(5300))

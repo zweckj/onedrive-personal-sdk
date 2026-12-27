@@ -5,7 +5,7 @@ from typing import Any
 
 from aiointercept import aiointercept
 
-from onedrive_personal_sdk.util.quick_xor_hash import QuickXorHash
+from aioonedrive.util.quick_xor_hash import QuickXorHash
 
 UPLOAD_URL = "https://upload.example.com/session"
 EXPIRATION = "2099-01-01T00:00:00Z"

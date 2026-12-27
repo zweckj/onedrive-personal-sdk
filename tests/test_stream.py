@@ -10,9 +10,9 @@ import pytest
 from aiohttp import ClientSession, ClientTimeout, TCPConnector
 from aiointercept import aiointercept
 
-from onedrive_personal_sdk import OneDriveClient, ResponseChunkIterator
-from onedrive_personal_sdk.const import GRAPH_BASE_URL
-from onedrive_personal_sdk.exceptions import ClientException, TimeoutException
+from aioonedrive import OneDriveClient, ResponseChunkIterator
+from aioonedrive.const import GRAPH_BASE_URL
+from aioonedrive.exceptions import ClientException, TimeoutException
 
 from .common import drive_folder
 

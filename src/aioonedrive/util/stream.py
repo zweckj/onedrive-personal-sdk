@@ -10,7 +10,7 @@ from typing import Self
 
 from aiohttp import ClientError, ClientResponse
 
-from onedrive_personal_sdk.exceptions import ClientException, TimeoutException
+from aioonedrive.exceptions import ClientException, TimeoutException
 
 
 class ResponseChunkIterator(AsyncIterator[bytes]):
