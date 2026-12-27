@@ -1,10 +1,16 @@
 """Tests for the OneDrive client."""
 
+import logging
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from aiohttp import ClientSession, ConnectionTimeoutError
+from aiohttp import (
+    ClientPayloadError,
+    ClientResponse,
+    ClientSession,
+    ConnectionTimeoutError,
+)
 from aiointercept import aiointercept
 
 from onedrive_personal_sdk import OneDriveClient
@@ -285,6 +291,23 @@ async def test_http_error(
     assert exc_info.value.status_code == status
 
 
+async def test_unauthorized_is_no_authentication_error(
+    mock_api: aiointercept, client: OneDriveClient
+) -> None:
+    """Test a 401 is not reported as an authentication error, on purpose.
+
+    Users had to sign in again although their login was still valid, see
+    https://github.com/home-assistant/core/issues/137380.
+    """
+    mock_api.get(DRIVE_URL, status=401, body="message")
+
+    with pytest.raises(HttpRequestException) as exc_info:
+        await client.get_drive()
+
+    assert not isinstance(exc_info.value, AuthenticationError)
+    assert exc_info.value.status_code == 401
+
+
 async def test_connection_error(mock_api: aiointercept, client: OneDriveClient) -> None:
     """Test a closed connection raises a OneDrive error."""
     mock_api.get(DRIVE_URL, exception=True, repeat=True)
@@ -293,12 +316,70 @@ async def test_connection_error(mock_api: aiointercept, client: OneDriveClient) 
         await client.get_drive()
 
 
-async def test_connection_timeout(
-    session: ClientSession, client: OneDriveClient
+@pytest.mark.parametrize("error", [ConnectionTimeoutError, TimeoutError])
+async def test_timeout(
+    session: ClientSession, client: OneDriveClient, error: type[Exception]
 ) -> None:
-    """Test a timeout while connecting raises a OneDrive error."""
+    """Test a timeout raises a OneDrive error."""
     with (
-        patch.object(session, "request", side_effect=ConnectionTimeoutError),
+        patch.object(session, "request", side_effect=error),
         pytest.raises(TimeoutException),
     ):
         await client.get_drive()
+
+
+@pytest.mark.parametrize("status", [200, 500])
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [(ClientPayloadError, ClientException), (TimeoutError, TimeoutException)],
+)
+async def test_error_while_reading_response(
+    mock_api: aiointercept,
+    client: OneDriveClient,
+    status: int,
+    error: type[Exception],
+    expected: type[OneDriveException],
+) -> None:
+    """Test an error after the response started raises a OneDrive error."""
+    mock_api.get(DRIVE_URL, status=status, payload={})
+
+    with (
+        patch.object(ClientResponse, "read", side_effect=error),
+        pytest.raises(expected),
+    ):
+        await client.get_drive()
+
+
+async def test_request_details_are_logged(
+    mock_api: aiointercept, client: OneDriveClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test the log has the details Microsoft needs to look into a request."""
+    caplog.set_level(logging.DEBUG, "onedrive_personal_sdk")
+    date = "Mon, 01 Jan 2024 00:00:00 GMT"
+    mock_api.get(
+        ITEM_URL,
+        payload=drive_folder(),
+        headers={"Date": date, "request-id": "abc", "client-request-id": "def"},
+    )
+
+    await client.get_drive_item("item-id")
+
+    assert (
+        f"GET {ITEM_URL} - Status: 200, Date: {date}, "
+        "Request ID: abc, Client Request ID: def"
+    ) in caplog.text
+
+
+async def test_query_is_not_logged(
+    mock_api: aiointercept, client: OneDriveClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test the log has the path of a request, but not its query."""
+    caplog.set_level(logging.DEBUG, "onedrive_personal_sdk")
+    next_url = f"{CHILDREN_URL}?$skiptoken=secret"
+    mock_api.get(CHILDREN_URL, payload={"value": [], "@odata.nextLink": next_url})
+    mock_api.get(next_url, payload={"value": []})
+
+    await client.list_drive_items("root")
+
+    assert caplog.text.count(f"GET {CHILDREN_URL} - Status: 200") == 2
+    assert "secret" not in caplog.text
