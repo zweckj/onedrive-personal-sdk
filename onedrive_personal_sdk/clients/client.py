@@ -15,6 +15,9 @@ from onedrive_personal_sdk.models.items import AppRoot, File, Folder, ItemUpdate
 
 _LOGGER = logging.getLogger(__name__)
 
+# The total depends on the size of the file, so only a stalled transfer is aborted
+TRANSFER_TIMEOUT = ClientTimeout(total=None, sock_connect=30, sock_read=120)
+
 
 class OneDriveClient(OneDriveBaseClient):
     """OneDrive API client."""
@@ -80,7 +83,7 @@ class OneDriveClient(OneDriveBaseClient):
             )
 
     async def download_drive_item(
-        self, path_or_id: str, timeout: ClientTimeout = ClientTimeout()
+        self, path_or_id: str, timeout: ClientTimeout = TRANSFER_TIMEOUT
     ) -> StreamReader:
         """Download items in a drive."""
         response = await self._request(
@@ -137,7 +140,7 @@ class OneDriveClient(OneDriveBaseClient):
         parent_id: str,
         file_name: str,
         data: Any,
-        timeout: ClientTimeout = ClientTimeout(),
+        timeout: ClientTimeout = TRANSFER_TIMEOUT,
     ) -> File:
         """Upload a file to a drive. Max 250MB file size."""
         headers = {"Content-Type": "text/plain"}

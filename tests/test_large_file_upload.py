@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import suppress
 from itertools import count
 from typing import Any
 from unittest.mock import DEFAULT, AsyncMock, Mock, call, patch
@@ -876,3 +877,22 @@ async def test_finished_upload_is_not_removed(
         await upload(upload_chunk_size=4 * CHUNK)
 
     assert removed_sessions(mock_api) == 0
+
+
+@pytest.mark.parametrize("status", [200, 400])
+async def test_own_session_is_closed(
+    mock_api: aiointercept, upload: Upload, status: int
+) -> None:
+    """Test the session that was created for an upload is closed."""
+    mock_api.post(CREATE_SESSION_URL, payload=upload_session())
+    mock_api.put(UPLOAD_URL, status=status, payload=drive_file(CONTENT))
+
+    with (
+        patch.object(
+            ClientSession, "close", autospec=True, side_effect=ClientSession.close
+        ) as close,
+        suppress(HttpRequestException),
+    ):
+        await upload(upload_chunk_size=4 * CHUNK, session=None)
+
+    close.assert_awaited_once()

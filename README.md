@@ -22,7 +22,7 @@ app = PublicClientApplication(
 )
 
 
-async def get_access_token(self) -> str:
+async def get_access_token() -> str:
     result = app.acquire_token_interactive(
         scopes=[
             "Files.ReadWrite.All",
@@ -44,6 +44,13 @@ client = OneDriveClient(get_access_token)
 client = OneDriveClient(get_access_token, session=session)
 ```
 
+Without a custom session, the client creates its own. Close it with `await client.close()`, or use the client as a context manager:
+
+```python
+async with OneDriveClient(get_access_token) as client:
+    root = await client.get_drive_item("root")
+```
+
 # Calling the API
 
 The client provides methods to interact with the OneDrive API. The methods are async and return the response from the API. Most methods accept item ids or paths as arguments.
@@ -58,14 +65,14 @@ item = await client.get_drive_item(item.id) # Get an item by id
 folder = await client.get_drive_item("root:/path/to/folder:") # Get a folder
 
 # List children of a folder
-children = await client.list_children("root:/path/to/folder:")
-children = await client.list_children(folder.id)
+children = await client.list_drive_items("root:/path/to/folder:")
+children = await client.list_drive_items(folder.id)
 
 ```
 
 # Uploading files
 
-Smaller files (<250MB) can be uploaded with the `upload` method. All files need to be provided as AsyncIterators. Such a generator can be created from `aiofiles`.
+Smaller files (<250MB) can be uploaded with the `upload_file` method. All files need to be provided as AsyncIterators. Such a generator can be created from `aiofiles`.
 
 ```python
 import aiofiles

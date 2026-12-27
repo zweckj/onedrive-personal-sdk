@@ -5,6 +5,8 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from types import TracebackType
+from typing import Self
 from urllib.parse import quote, urlsplit
 
 from aiohttp import ClientError, ClientResponse, ClientSession
@@ -65,7 +67,24 @@ class OneDriveBaseClient:
     ) -> None:
         """Initialize the client."""
         self._get_access_token = get_access_token
+        self._owns_session = session is None
         self._session = session or ClientSession()
+
+    async def close(self) -> None:
+        """Close the session, unless it was passed to the client."""
+        if self._owns_session:
+            await self._session.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self.close()
 
     async def _request(
         self, method: HttpMethod, url: str, authorize: bool = True, **kwargs
