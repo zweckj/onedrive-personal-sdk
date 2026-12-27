@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import AsyncIterator, Mapping
 from types import TracebackType
+from typing import Self
 
-from aiohttp import ClientResponse
+from aiohttp import ClientError, ClientResponse
+
+from onedrive_personal_sdk.exceptions import ClientException, TimeoutException
 
 
-class ResponseChunkIterator:
+class ResponseChunkIterator(AsyncIterator[bytes]):
     """Async iterator over the chunks of a response body that owns the response.
 
     A partially read aiohttp response holds its connection until it is closed and
@@ -21,42 +25,56 @@ class ResponseChunkIterator:
     Garbage collection may happen in any thread, the response is then closed on
     the event loop. close() and aclose() must be called from the event loop
     thread, and may be called while a read is in flight in another task, the
-    pending read then raises ClientConnectionError.
+    pending read then raises ClientException.
 
-    Once the body is fully read or close() is called, the iterator is exhausted
-    and further iteration stops immediately. If reading raised, further reads
-    raise as well, so a truncated body is not mistaken for a complete one.
+    Iteration only stops at the end of the body. After an error or an early
+    close, further reads raise ClientException, so a truncated body is not
+    mistaken for a complete one.
     """
 
     __slots__ = ("_closed", "_exhausted", "_loop", "_response")
 
     def __init__(self, response: ClientResponse) -> None:
         """Initialize."""
-        self._response = response
+        self._closed = True  # for __del__, if there is no running event loop
         self._loop = asyncio.get_running_loop()
-        self._closed = False
+        self._response = response
         self._exhausted = False
+        self._closed = False
 
     @property
-    def response(self) -> ClientResponse:
-        """The underlying response, e.g. for status and headers."""
-        return self._response
+    def status(self) -> int:
+        """Status of the response."""
+        return self._response.status
 
-    def __aiter__(self) -> ResponseChunkIterator:
+    @property
+    def headers(self) -> Mapping[str, str]:
+        """Headers of the response, their names are case-insensitive."""
+        return self._response.headers
+
+    def __aiter__(self) -> Self:
         """Iterate."""
         return self
 
     async def __anext__(self) -> bytes:
         """Return the next chunk of the body."""
-        # A closed response's reader raises, so don't read from it again
         if self._exhausted:
             raise StopAsyncIteration
+        if self._closed:
+            raise ClientException("Closed before the body was fully read")
         try:
             chunk = await self._response.content.readany()
+        except TimeoutError as err:
+            self.close()
+            raise TimeoutException("Timeout while reading the body") from err
+        except ClientError as err:
+            self.close()
+            raise ClientException(f"Error while reading the body: {err}") from err
         except BaseException:
-            self._close_response()
+            self.close()
             raise
         if not chunk:
+            self._exhausted = True
             self.close()
             raise StopAsyncIteration
         return chunk
@@ -65,21 +83,16 @@ class ResponseChunkIterator:
         """Read the remaining body and close the response."""
         return b"".join([chunk async for chunk in self])
 
-    def _close_response(self) -> None:
-        """Close the response, which makes further reads raise."""
-        self._closed = True
-        self._response.close()
-
     def close(self) -> None:
         """Close the response and release its connection."""
-        self._exhausted = True
-        self._close_response()
+        self._closed = True
+        self._response.close()
 
     async def aclose(self) -> None:
         """Close the response and release its connection."""
         self.close()
 
-    async def __aenter__(self) -> ResponseChunkIterator:
+    async def __aenter__(self) -> Self:
         """Enter the context, the response is closed on exit."""
         return self
 

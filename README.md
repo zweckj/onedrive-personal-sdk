@@ -65,7 +65,7 @@ children = await client.list_children(folder.id)
 
 # Downloading files
 
-`download_drive_item` returns a `ResponseChunkIterator`, an async iterator over the body chunks that owns the HTTP response. The response is closed once the body is fully read, when reading fails, or when the iterator is closed.
+`download_drive_item` returns a `ResponseChunkIterator`, an async iterator over the body chunks that owns the HTTP response. The response is closed once the body is fully read, when reading fails, or when the iterator is closed. Reading after an error or an early close raises a `ClientException`, so an incomplete file is never mistaken for a complete one.
 
 ```python
 # Read the whole (small) file
@@ -81,6 +81,12 @@ async with await client.download_drive_item(item.id) as stream:
     async for chunk in stream:
         if done:
             break
+```
+
+Cancelling a read closes the response as well, so don't wrap single reads in `asyncio.wait_for()`. To limit how long the server may take between chunks, pass a timeout instead:
+
+```python
+stream = await client.download_drive_item(item.id, timeout=ClientTimeout(sock_read=60))
 ```
 
 # Uploading files
