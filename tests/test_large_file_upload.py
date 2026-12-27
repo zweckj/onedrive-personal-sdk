@@ -1,12 +1,13 @@
 """Tests for the large file upload."""
 
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from itertools import count
 from typing import Any
 from unittest.mock import DEFAULT, AsyncMock, Mock, call, patch
 
 import pytest
-from aiohttp import ClientSession
+from aiohttp import ClientPayloadError, ClientResponse, ClientSession
 from aiohttp.http_writer import StreamWriter
 from aiointercept import aiointercept
 
@@ -83,6 +84,20 @@ def sent_ranges(mock_api: aiointercept) -> list[tuple[int, int]]:
         ranges.append((int(start), int(end) + 1))
         assert request.captured_body == CONTENT[int(start) : int(end) + 1]
     return ranges
+
+
+def fail_call(
+    func: Callable[..., Awaitable[Any]], number: int, error: Exception
+) -> Callable[..., Awaitable[Any]]:
+    """Return the function, with an error instead of the call with that number."""
+    calls = count(1)
+
+    async def _func(*args: Any) -> Any:
+        if next(calls) == number:
+            raise error
+        return await func(*args)
+
+    return _func
 
 
 def accept_upload(mock_api: aiointercept, *chunk_ends: int) -> None:
@@ -643,3 +658,39 @@ async def test_invalid_options(
         await upload(**options)
 
     assert not mock_api.ordered_requests
+
+
+async def test_upload_url_is_not_logged(
+    mock_api: aiointercept, upload: Upload, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test the log doesn't have the upload URL, which is already authenticated."""
+    caplog.set_level(logging.DEBUG, "onedrive_personal_sdk")
+    accept_upload(mock_api, CHUNK, 2 * CHUNK, 3 * CHUNK)
+
+    await upload()
+
+    assert "PUT https://upload.example.com - Status: 200" in caplog.text
+    assert UPLOAD_URL not in caplog.text
+
+
+async def test_lost_response_body_retried(
+    mock_api: aiointercept, upload: Upload
+) -> None:
+    """Test a chunk is sent again if the connection is lost during the response."""
+    mock_api.post(CREATE_SESSION_URL, payload=upload_session())
+    mock_api.put(UPLOAD_URL, payload=next_range(CHUNK))
+    mock_api.put(UPLOAD_URL, status=416)
+    mock_api.get(UPLOAD_URL, payload=next_range(CHUNK))
+    mock_api.put(UPLOAD_URL, payload=next_range(2 * CHUNK))
+    mock_api.put(UPLOAD_URL, payload=next_range(3 * CHUNK))
+    mock_api.put(UPLOAD_URL, payload=drive_file(CONTENT))
+
+    with patch.object(
+        ClientResponse,
+        "read",
+        autospec=True,
+        side_effect=fail_call(ClientResponse.read, 2, ClientPayloadError()),
+    ):
+        await upload()
+
+    assert sent_ranges(mock_api)[:3] == [(0, CHUNK), (0, CHUNK), (CHUNK, 2 * CHUNK)]

@@ -1,10 +1,12 @@
 """OneDrive base API client."""
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
-from aiohttp import ClientError, ClientResponse, ClientSession, ConnectionTimeoutError
+from aiohttp import ClientError, ClientResponse, ClientSession
 
 from onedrive_personal_sdk.const import HttpMethod
 from onedrive_personal_sdk.exceptions import (
@@ -16,6 +18,17 @@ from onedrive_personal_sdk.exceptions import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+@contextmanager
+def _wrap_errors() -> Iterator[None]:
+    """Raise errors of aiohttp as OneDrive errors."""
+    try:
+        yield
+    except TimeoutError as err:
+        raise TimeoutException from err
+    except ClientError as err:
+        raise ClientException from err
 
 
 class OneDriveBaseClient:
@@ -39,35 +52,37 @@ class OneDriveBaseClient:
             token = await self._get_access_token()
             headers["Authorization"] = f"Bearer {token}"
 
-        try:
+        with _wrap_errors():
             response = await self._session.request(
                 method.value, url, headers=headers, **kwargs
             )
-        except ConnectionTimeoutError as err:
-            raise TimeoutException from err
-        except ClientError as err:
-            raise ClientException from err
 
         date = response.headers.get(
             "Date",
             f"Estimated: {datetime.now(timezone.utc).strftime('%a, %d %b %Y %H:%M:%S GMT')}",
         )
 
+        # A URL that needs no token is a secret itself, including its path
+        parts = urlsplit(url)
+        log_url = f"{parts.scheme}://{parts.netloc}{parts.path if authorize else ''}"
+
         _LOGGER.debug(
             "%s %s - Status: %s, Date: %s, Request ID: %s, Client Request ID: %s",
             method.value,
-            url,
+            log_url,
             response.status,
             date,
             response.headers.get("request-id", "N/A"),
             response.headers.get("client-request-id", "N/A"),
         )
         if response.status >= 400:
+            with _wrap_errors():
+                message = await response.text()
             if response.status == 403:
-                raise AuthenticationError(response.status, await response.text())
+                raise AuthenticationError(response.status, message)
             if response.status == 404:
-                raise NotFoundError(response.status, await response.text())
-            raise HttpRequestException(response.status, await response.text())
+                raise NotFoundError(response.status, message)
+            raise HttpRequestException(response.status, message)
         return response
 
     async def _request_json(
@@ -80,4 +95,5 @@ class OneDriveBaseClient:
     ) -> dict:
         """Make a request to the API and get json."""
         response = await self._request(method, url, authorize, **kwargs)
-        return await response.json(content_type=content_type)
+        with _wrap_errors():
+            return await response.json(content_type=content_type)
