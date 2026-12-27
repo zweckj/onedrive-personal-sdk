@@ -5,7 +5,7 @@ from typing import Any
 
 from aiohttp import ClientTimeout
 
-from onedrive_personal_sdk.clients.base import OneDriveBaseClient
+from onedrive_personal_sdk.clients.base import OneDriveBaseClient, item_url
 from onedrive_personal_sdk.const import GRAPH_BASE_URL, ConflictBehavior, HttpMethod
 from onedrive_personal_sdk.exceptions import (
     NotFoundError,
@@ -16,11 +16,14 @@ from onedrive_personal_sdk.util.stream import ResponseChunkIterator
 
 _LOGGER = logging.getLogger(__name__)
 
+# The total depends on the size of the file, so only a stalled transfer is aborted
+TRANSFER_TIMEOUT = ClientTimeout(total=None, sock_connect=30, sock_read=120)
+
 
 class OneDriveClient(OneDriveBaseClient):
     """OneDrive API client."""
 
-    def _dict_to_item(self, item: dict) -> File | Folder:
+    def _dict_to_item(self, item: dict[str, Any]) -> File | Folder:
         if "folder" in item:
             return Folder.from_dict(item)
         if "file" in item:
@@ -34,10 +37,10 @@ class OneDriveClient(OneDriveBaseClient):
 
     async def get_drive_item(self, path_or_id: str) -> File | Folder:
         """Get a drive item by path."""
-        result = await self._request_json(
-            HttpMethod.GET, f"{GRAPH_BASE_URL}/me/drive/items/{path_or_id}"
-        )
-        return self._dict_to_item(result)
+        return await self._get_item(item_url(path_or_id))
+
+    async def _get_item(self, url: str) -> File | Folder:
+        return self._dict_to_item(await self._request_json(HttpMethod.GET, url))
 
     async def get_approot(self) -> AppRoot:
         """Get the approot."""
@@ -47,12 +50,19 @@ class OneDriveClient(OneDriveBaseClient):
         return AppRoot.from_dict(result)
 
     async def list_drive_items(self, path_or_id: str) -> list[File | Folder]:
-        """List items in a drive."""
+        """List the files and folders in a folder.
+
+        Other items are left out, e.g. notebooks and items shared by other users.
+        """
         items: list[File | Folder] = []
-        next_link = f"{GRAPH_BASE_URL}/me/drive/items/{path_or_id}/children"
+        next_link = f"{item_url(path_or_id)}/children"
         while next_link:
             response = await self._request_json(HttpMethod.GET, next_link)
-            items.extend(self._dict_to_item(item) for item in response["value"])
+            for item in response["value"]:
+                if "folder" in item or "file" in item:
+                    items.append(self._dict_to_item(item))
+                else:
+                    _LOGGER.debug("Skipping item %s of unknown type", item.get("id"))
             next_link = response.get("@odata.nextLink", "")
         return items
 
@@ -63,18 +73,18 @@ class OneDriveClient(OneDriveBaseClient):
         if delete_permanently:
             await self._request(
                 HttpMethod.POST,
-                f"{GRAPH_BASE_URL}/me/drive/items/{path_or_id}/permanentDelete",
+                f"{item_url(path_or_id)}/permanentDelete",
                 data={},
             )
         else:
             await self._request_json(
                 HttpMethod.DELETE,
-                f"{GRAPH_BASE_URL}/me/drive/items/{path_or_id}",
+                item_url(path_or_id),
                 content_type=None,
             )
 
     async def download_drive_item(
-        self, path_or_id: str, timeout: ClientTimeout = ClientTimeout()
+        self, path_or_id: str, timeout: ClientTimeout = TRANSFER_TIMEOUT
     ) -> ResponseChunkIterator:
         """Download an item in a drive.
 
@@ -85,7 +95,7 @@ class OneDriveClient(OneDriveBaseClient):
         """
         response = await self._request(
             HttpMethod.GET,
-            f"{GRAPH_BASE_URL}/me/drive/items/{path_or_id}/content",
+            f"{item_url(path_or_id)}/content",
             timeout=timeout,
         )
         return ResponseChunkIterator(response)
@@ -96,7 +106,7 @@ class OneDriveClient(OneDriveBaseClient):
         """Update items in a drive."""
         response = await self._request(
             HttpMethod.PATCH,
-            f"{GRAPH_BASE_URL}/me/drive/items/{path_or_id}",
+            item_url(path_or_id),
             json=data.to_dict(),
         )
         if response.status == 204:
@@ -112,12 +122,12 @@ class OneDriveClient(OneDriveBaseClient):
     ) -> Folder:
         """Create a folder in a drive."""
         try:
-            item = await self.get_drive_item(f"{parent_id}:/{name}:")
+            item = await self._get_item(item_url(parent_id, name))
         except NotFoundError:
             _LOGGER.debug("Creating folder %s in %s", name, parent_id)
             response = await self._request_json(
                 HttpMethod.POST,
-                f"{GRAPH_BASE_URL}/me/drive/items/{parent_id}/children",
+                f"{item_url(parent_id)}/children",
                 json={
                     "name": name,
                     "folder": {},
@@ -137,13 +147,13 @@ class OneDriveClient(OneDriveBaseClient):
         parent_id: str,
         file_name: str,
         data: Any,
-        timeout: ClientTimeout = ClientTimeout(),
+        timeout: ClientTimeout = TRANSFER_TIMEOUT,
     ) -> File:
         """Upload a file to a drive. Max 250MB file size."""
         headers = {"Content-Type": "text/plain"}
         response = await self._request_json(
             HttpMethod.PUT,
-            f"{GRAPH_BASE_URL}/me/drive/items/{parent_id}:/{file_name}:/content",
+            f"{item_url(parent_id, file_name)}/content",
             data=data,
             headers=headers,
             timeout=timeout,

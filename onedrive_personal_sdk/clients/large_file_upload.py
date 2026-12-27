@@ -7,14 +7,15 @@ from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from datetime import datetime, timezone
+from typing import Any
 
-from aiohttp import ClientSession
+from aiohttp import ClientSession, ClientTimeout
 from aiohttp.abc import AbstractStreamWriter
 from aiohttp.payload import BytesPayload
 from mashumaro.exceptions import MissingField
 
-from onedrive_personal_sdk.clients.base import OneDriveBaseClient
-from onedrive_personal_sdk.const import GRAPH_BASE_URL, ConflictBehavior, HttpMethod
+from onedrive_personal_sdk.clients.base import OneDriveBaseClient, item_url
+from onedrive_personal_sdk.const import ConflictBehavior, HttpMethod
 from onedrive_personal_sdk.exceptions import (
     ClientException,
     ExpectedRangeNotInBufferError,
@@ -34,7 +35,7 @@ from onedrive_personal_sdk.models.upload import (
 from onedrive_personal_sdk.util.quick_xor_hash import QuickXorHash
 
 UPLOAD_CHUNK_SIZE = 16 * 320 * 1024  # 5.2MB
-MAX_CHUNK_RETRIES = 6 # Maximum retries per chunk
+MAX_CHUNK_RETRIES = 6  # Maximum retries per chunk
 CHUNK_UNIT_SIZE = 320 * 1024  # 320kB - OneDrive requires chunks to be multiples of this
 # Below this, the fixed per-request overhead dominates and the measured speed
 # drops, which would shrink the chunks further on every adjustment
@@ -48,7 +49,20 @@ MAX_CHUNK_SIZE_FACTOR = 2
 # Chunks are handed to the connection in pieces of this size
 UPLOAD_WRITE_SIZE = 1024 * 1024
 
+# Removing an unfinished upload must not delay its error for long
+CANCEL_TIMEOUT = ClientTimeout(total=10)
+
 _LOGGER = logging.getLogger(__name__)
+
+
+def _is_temporary(err: HttpRequestException) -> bool:
+    """Return if the same request can succeed later."""
+    return err.status_code == 429 or err.status_code >= 500
+
+
+def _retry_delay(err: HttpRequestException, retries: int) -> float:
+    """Return the seconds to wait before a retry."""
+    return 2**retries if err.retry_after is None else err.retry_after
 
 
 class _ChunkPayload(BytesPayload):
@@ -239,13 +253,20 @@ class LargeFileUploadClient(OneDriveBaseClient):
             upload_session = await self.create_upload_session(
                 defer_commit, conflict_behavior
             )
-            return await self.start_upload(upload_session, validate_hash)
+            try:
+                return await self.start_upload(upload_session, validate_hash)
+            except (HashMismatchError, UploadSessionExpired):
+                raise  # the session is already gone
+            except BaseException:
+                await self._cancel_upload_session(upload_session)
+                raise
         except MissingField as err:
             raise OneDriveException(
                 f"Unexpected response from OneDrive: {err}"
             ) from err
         finally:
             await self._content_stream.aclose()
+            await self.close()
 
     async def create_upload_session(
         self,
@@ -260,7 +281,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
             "name": self._file.name,
         }
 
-        url = f"{GRAPH_BASE_URL}/me/drive/items/{self._file.folder_path_id}:/{self._file.name}:/createUploadSession"
+        url = f"{item_url(self._file.folder_path_id, self._file.name)}/createUploadSession"
         response = await self._request_json(HttpMethod.POST, url=url, json=content)
         upload_session = LargeFileUploadSession.from_dict(response)
         upload_session.deferred_commit = defer_commit
@@ -288,8 +309,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
                 ):  # Loop in case the buffer is larger than chunk size
                     current_chunk_size = self._upload_chunk_size
                     chunk_view = memoryview(self._buffer.buffer)[
-                        total_uploaded_bytes : total_uploaded_bytes
-                        + current_chunk_size
+                        total_uploaded_bytes : total_uploaded_bytes + current_chunk_size
                     ]
                     try:
                         chunk_result = await self._async_upload_chunk(
@@ -328,9 +348,8 @@ class LargeFileUploadClient(OneDriveBaseClient):
                         if err.status_code == 404:
                             _LOGGER.debug("Session not found")
                             raise UploadSessionExpired from err
-                        # 500 error, wait then retry
-                        if int(err.status_code / 100) == 5:
-                            await asyncio.sleep(2**retries)
+                        if _is_temporary(err):
+                            await asyncio.sleep(_retry_delay(err, retries))
                             continue
                         # range not satisfiable, retry with new range
                         if err.status_code in (409, 416):
@@ -432,7 +451,9 @@ class LargeFileUploadClient(OneDriveBaseClient):
 
         return file
 
-    async def _upload_last_chunk(self, upload_session: LargeFileUploadSession) -> dict:
+    async def _upload_last_chunk(
+        self, upload_session: LargeFileUploadSession
+    ) -> dict[str, Any]:
         """Upload the rest of the buffer, retrying temporary errors."""
         retries = 0
         while True:
@@ -448,6 +469,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
                 retries += 1
                 if retries > MAX_CHUNK_RETRIES:
                     raise
+                await asyncio.sleep(2**retries)
             except HttpRequestException as err:
                 _LOGGER.debug(
                     "Error during upload of last chunk: %s: %s", err.status_code, err
@@ -467,7 +489,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
                         raise
                     await self._fix_range(expected.next_expected_range_start)
                     continue
-                if err.status_code < 500:
+                if not _is_temporary(err):
                     raise
                 if (
                     self._upload_result.expiration_date_time
@@ -475,14 +497,14 @@ class LargeFileUploadClient(OneDriveBaseClient):
                     <= datetime.now(timezone.utc)
                 ):
                     raise UploadSessionExpired from err
-            await asyncio.sleep(2**retries)
+                await asyncio.sleep(_retry_delay(err, retries))
 
-    async def _get_uploaded_file(self) -> dict | None:
+    async def _get_uploaded_file(self) -> dict[str, Any] | None:
         """Return the file if it is already stored with the uploaded content."""
         try:
             item = await self._request_json(
                 HttpMethod.GET,
-                f"{GRAPH_BASE_URL}/me/drive/items/{self._file.folder_path_id}:/{self._file.name}:",
+                item_url(self._file.folder_path_id, self._file.name),
             )
         except NotFoundError:
             return None
@@ -493,7 +515,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
 
     async def _async_upload_chunk(
         self, upload_url: str, start: int, end: int, chunk_data: bytearray | memoryview
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Upload a part to the session."""
 
         headers: dict[str, str] = {}
@@ -575,13 +597,30 @@ class LargeFileUploadClient(OneDriveBaseClient):
         result = await self._request(
             HttpMethod.POST, upload_session.upload_url, authorize=False
         )
-        if result.status != 201:
+        if result.status not in (200, 201):
             raise OneDriveException(f"Failed to commit file, status: {result.status}")
-        result_json = await self._request_json(
-            HttpMethod.GET,
-            f"{GRAPH_BASE_URL}/me/drive/items/{self._file.folder_path_id}:/{self._file.name}:",
+        committed = await self._read_json(result, content_type=None)
+        # The file can have a new name after a conflict, so prefer its id
+        url = (
+            item_url(committed["id"])
+            if committed and "id" in committed
+            else item_url(self._file.folder_path_id, self._file.name)
         )
-        return File.from_dict(result_json)
+        return File.from_dict(await self._request_json(HttpMethod.GET, url))
+
+    async def _cancel_upload_session(
+        self, upload_session: LargeFileUploadSession
+    ) -> None:
+        """Try to remove the uploaded chunks from the server."""
+        try:
+            await self._request(
+                HttpMethod.DELETE,
+                upload_session.upload_url,
+                authorize=False,
+                timeout=CANCEL_TIMEOUT,
+            )
+        except Exception as err:  # must not replace the error of the upload
+            _LOGGER.debug("Error while cancelling the upload session: %r", err)
 
     def _hash_until(self, end: int) -> None:
         """Hash the buffered bytes up to a file position, each byte only once."""
@@ -612,7 +651,9 @@ class LargeFileUploadClient(OneDriveBaseClient):
         _LOGGER.debug("Fixing range to %s", expected_start)
         # the server already has the bytes that are dropped from the buffer
         self._hash_until(expected_start)
-        self._buffer.buffer = self._buffer.buffer[(expected_start - self._buffer.start_byte):]
+        self._buffer.buffer = self._buffer.buffer[
+            (expected_start - self._buffer.start_byte) :
+        ]
         self._buffer.start_byte = expected_start
         self._start = expected_start
 

@@ -1,10 +1,17 @@
 """Tests for the OneDrive client."""
 
+import logging
+import re
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from aiohttp import ClientSession, ConnectionTimeoutError
+from aiohttp import (
+    ClientPayloadError,
+    ClientResponse,
+    ClientSession,
+    ConnectionTimeoutError,
+)
 from aiointercept import aiointercept
 
 from onedrive_personal_sdk import OneDriveClient
@@ -125,6 +132,25 @@ async def test_list_items(mock_api: aiointercept, client: OneDriveClient) -> Non
     items = await client.list_drive_items("root")
 
     assert [type(item) for item in items] == [Folder, File]
+
+
+@pytest.mark.parametrize(
+    "facet",
+    [
+        pytest.param({"package": {"type": "oneNote"}}, id="notebook"),
+        pytest.param({"remoteItem": {"id": "remote-id", "folder": {}}}, id="shared"),
+    ],
+)
+async def test_list_skips_other_items(
+    mock_api: aiointercept, client: OneDriveClient, facet: dict[str, Any]
+) -> None:
+    """Test an item that is neither a file nor a folder doesn't fail the listing."""
+    other_item = {"id": "other-id", "name": "other", **facet}
+    mock_api.get(CHILDREN_URL, payload={"value": [other_item, drive_folder()]})
+
+    items = await client.list_drive_items("root")
+
+    assert [item.id for item in items] == ["folder-id"]
 
 
 async def test_list_empty_folder(
@@ -285,6 +311,23 @@ async def test_http_error(
     assert exc_info.value.status_code == status
 
 
+async def test_unauthorized_is_no_authentication_error(
+    mock_api: aiointercept, client: OneDriveClient
+) -> None:
+    """Test a 401 is not reported as an authentication error, on purpose.
+
+    Users had to sign in again although their login was still valid, see
+    https://github.com/home-assistant/core/issues/137380.
+    """
+    mock_api.get(DRIVE_URL, status=401, body="message")
+
+    with pytest.raises(HttpRequestException) as exc_info:
+        await client.get_drive()
+
+    assert not isinstance(exc_info.value, AuthenticationError)
+    assert exc_info.value.status_code == 401
+
+
 async def test_connection_error(mock_api: aiointercept, client: OneDriveClient) -> None:
     """Test a closed connection raises a OneDrive error."""
     mock_api.get(DRIVE_URL, exception=True, repeat=True)
@@ -293,12 +336,165 @@ async def test_connection_error(mock_api: aiointercept, client: OneDriveClient) 
         await client.get_drive()
 
 
-async def test_connection_timeout(
-    session: ClientSession, client: OneDriveClient
+@pytest.mark.parametrize("error", [ConnectionTimeoutError, TimeoutError])
+async def test_timeout(
+    session: ClientSession, client: OneDriveClient, error: type[Exception]
 ) -> None:
-    """Test a timeout while connecting raises a OneDrive error."""
+    """Test a timeout raises a OneDrive error."""
     with (
-        patch.object(session, "request", side_effect=ConnectionTimeoutError),
+        patch.object(session, "request", side_effect=error),
         pytest.raises(TimeoutException),
     ):
         await client.get_drive()
+
+
+@pytest.mark.parametrize("status", [200, 500])
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [(ClientPayloadError, ClientException), (TimeoutError, TimeoutException)],
+)
+async def test_error_while_reading_response(
+    mock_api: aiointercept,
+    client: OneDriveClient,
+    status: int,
+    error: type[Exception],
+    expected: type[OneDriveException],
+) -> None:
+    """Test an error after the response started raises a OneDrive error."""
+    mock_api.get(DRIVE_URL, status=status, payload={})
+
+    with (
+        patch.object(ClientResponse, "read", side_effect=error),
+        pytest.raises(expected),
+    ):
+        await client.get_drive()
+
+
+async def test_request_details_are_logged(
+    mock_api: aiointercept, client: OneDriveClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test the log has the details Microsoft needs to look into a request."""
+    caplog.set_level(logging.DEBUG, "onedrive_personal_sdk")
+    date = "Mon, 01 Jan 2024 00:00:00 GMT"
+    mock_api.get(
+        ITEM_URL,
+        payload=drive_folder(),
+        headers={"Date": date, "request-id": "abc", "client-request-id": "def"},
+    )
+
+    await client.get_drive_item("item-id")
+
+    assert (
+        f"GET {ITEM_URL} - Status: 200, Date: {date}, "
+        "Request ID: abc, Client Request ID: def"
+    ) in caplog.text
+
+
+async def test_query_is_not_logged(
+    mock_api: aiointercept, client: OneDriveClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test the log has the path of a request, but not its query."""
+    caplog.set_level(logging.DEBUG, "onedrive_personal_sdk")
+    next_url = f"{CHILDREN_URL}?$skiptoken=secret"
+    mock_api.get(CHILDREN_URL, payload={"value": [], "@odata.nextLink": next_url})
+    mock_api.get(next_url, payload={"value": []})
+
+    await client.list_drive_items("root")
+
+    assert caplog.text.count(f"GET {CHILDREN_URL} - Status: 200") == 2
+    assert "secret" not in caplog.text
+
+
+SPECIAL_NAME = "a#b?c %20.tar"
+# Raw paths of the requests, a # and ? would otherwise not be part of them
+SPECIAL_CHILD_PATH = "/v1.0/me/drive/items/root:/a%23b%3Fc%20%2520.tar:"
+
+
+def requested_paths(mock_api: aiointercept) -> list[str]:
+    """Return the paths of all requests, as they were sent."""
+    return [request.url.raw_path_qs for _, request in mock_api.ordered_requests]
+
+
+async def test_upload_file_with_special_name(
+    mock_api: aiointercept, client: OneDriveClient
+) -> None:
+    """Test the name of an uploaded file is encoded."""
+    mock_api.put(re.compile(".*"), payload=drive_file(b""))
+
+    await client.upload_file("root", SPECIAL_NAME, b"")
+
+    assert requested_paths(mock_api) == [f"{SPECIAL_CHILD_PATH}/content"]
+
+
+async def test_create_folder_with_special_name(
+    mock_api: aiointercept, client: OneDriveClient
+) -> None:
+    """Test the name is encoded in the URL, but not in the body."""
+    mock_api.get(re.compile(".*"), status=404)
+    mock_api.post(re.compile(".*"), status=201, payload=drive_folder())
+
+    await client.create_folder("root", SPECIAL_NAME)
+
+    assert requested_paths(mock_api)[0] == SPECIAL_CHILD_PATH
+    assert sent_json(mock_api, "POST")["name"] == SPECIAL_NAME
+
+
+@pytest.mark.parametrize("path", ["root:/a#b c.tar:", "root:/a%23b%20c.tar:"])
+async def test_special_path(
+    mock_api: aiointercept, client: OneDriveClient, path: str
+) -> None:
+    """Test a path is found, whether or not the caller encoded it."""
+    mock_api.get(re.compile(".*"), payload=drive_file(b""))
+
+    await client.get_drive_item(path)
+
+    assert requested_paths(mock_api) == ["/v1.0/me/drive/items/root:/a%23b%20c.tar:"]
+
+
+async def test_own_session_is_closed(mock_api: aiointercept) -> None:
+    """Test the client closes the session it created."""
+    mock_api.get(ITEM_URL, payload=drive_folder())
+
+    with patch.object(
+        ClientSession, "close", autospec=True, side_effect=ClientSession.close
+    ) as close:
+        async with OneDriveClient(AsyncMock(return_value="token")) as client:
+            await client.get_drive_item("item-id")
+            close.assert_not_called()
+
+    close.assert_awaited_once()
+
+
+async def test_passed_session_stays_open(session: ClientSession) -> None:
+    """Test the client doesn't close a session it was given."""
+    async with OneDriveClient(AsyncMock(return_value="token"), session):
+        pass
+
+    assert not session.closed
+
+
+@pytest.mark.parametrize("transfer", ["upload", "download"])
+async def test_stalled_transfer(
+    mock_api: aiointercept,
+    session: ClientSession,
+    client: OneDriveClient,
+    transfer: str,
+) -> None:
+    """Test a transfer is aborted if it stalls, but has no total timeout.
+
+    The default total of aiohttp would abort large files on slow connections.
+    """
+    mock_api.put(f"{FOLDER_URL}/content", payload=drive_file(b""))
+    mock_api.get(f"{ITEM_URL}/content", body=b"")
+    calls = {
+        "upload": lambda: client.upload_file("root", "Backups", b""),
+        "download": lambda: client.download_drive_item("item-id"),
+    }
+
+    with patch.object(session, "request", wraps=session.request) as request:
+        await calls[transfer]()
+
+    timeout = request.call_args.kwargs["timeout"]
+    assert timeout.total is None
+    assert timeout.sock_connect
+    assert timeout.sock_read

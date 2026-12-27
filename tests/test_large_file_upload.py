@@ -1,12 +1,16 @@
 """Tests for the large file upload."""
 
+import asyncio
+import logging
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import suppress
 from itertools import count
 from typing import Any
 from unittest.mock import DEFAULT, AsyncMock, Mock, call, patch
 
 import pytest
-from aiohttp import ClientSession
+from aiohttp import ClientPayloadError, ClientResponse, ClientSession
 from aiohttp.http_writer import StreamWriter
 from aiointercept import aiointercept
 
@@ -43,12 +47,18 @@ Upload = Callable[..., Awaitable[File]]
 
 
 @pytest.fixture(autouse=True)
-def no_retry_delay() -> Iterator[None]:
+def retry_delay() -> Iterator[AsyncMock]:
     """Skip the delays between retries."""
     with patch(
         "onedrive_personal_sdk.clients.large_file_upload.asyncio.sleep", AsyncMock()
-    ):
-        yield
+    ) as sleep:
+        yield sleep
+
+
+@pytest.fixture(autouse=True)
+def session_removal(mock_api: aiointercept) -> None:
+    """Accept that an unfinished upload is removed."""
+    mock_api.delete(UPLOAD_URL, status=204)
 
 
 @pytest.fixture(
@@ -83,6 +93,20 @@ def sent_ranges(mock_api: aiointercept) -> list[tuple[int, int]]:
         ranges.append((int(start), int(end) + 1))
         assert request.captured_body == CONTENT[int(start) : int(end) + 1]
     return ranges
+
+
+def fail_call(
+    func: Callable[..., Awaitable[Any]], number: int, error: Exception
+) -> Callable[..., Awaitable[Any]]:
+    """Return the function, with an error instead of the call with that number."""
+    calls = count(1)
+
+    async def _func(*args: Any) -> Any:
+        if next(calls) == number:
+            raise error
+        return await func(*args)
+
+    return _func
 
 
 def accept_upload(mock_api: aiointercept, *chunk_ends: int) -> None:
@@ -354,7 +378,11 @@ async def test_upload_single_request(mock_api: aiointercept, upload: Upload) -> 
 
 
 async def test_create_session(mock_api: aiointercept, upload: Upload) -> None:
-    """Test the session is created with the token and the requested options."""
+    """Test the session is created with the token and the requested options.
+
+    The body differs from the documentation on purpose, which has the name, and
+    optionally the size, in the item. That was tried and removed again.
+    """
     accept_upload(mock_api, CHUNK, 2 * CHUNK, 3 * CHUNK)
 
     await upload(conflict_behavior=ConflictBehavior.FAIL)
@@ -395,12 +423,34 @@ async def test_progress_callback(mock_api: aiointercept, upload: Upload) -> None
     ]
 
 
-async def test_deferred_commit(mock_api: aiointercept, upload: Upload) -> None:
-    """Test a deferred upload is committed and the file is fetched afterwards."""
+@pytest.mark.parametrize("status", [200, 201])
+@pytest.mark.parametrize(
+    ("response", "file_url"),
+    [
+        pytest.param(
+            {"payload": {"id": "new-id", "name": "backup 1.tar"}},
+            f"{GRAPH_BASE_URL}/me/drive/items/new-id",
+            id="renamed",
+        ),
+        pytest.param({}, ITEM_URL, id="empty_response"),
+    ],
+)
+async def test_deferred_commit(
+    mock_api: aiointercept,
+    upload: Upload,
+    status: int,
+    response: dict[str, Any],
+    file_url: str,
+) -> None:
+    """Test a deferred upload is committed and that file is fetched afterwards.
+
+    The response of the commit is on purpose only used to find the file, as it
+    may not have all properties, e.g. no hash to validate.
+    """
     mock_api.post(CREATE_SESSION_URL, payload=upload_session())
     mock_api.put(UPLOAD_URL, payload=next_range(SIZE))
-    mock_api.post(UPLOAD_URL, status=201)
-    mock_api.get(ITEM_URL, payload=drive_file(CONTENT))
+    mock_api.post(UPLOAD_URL, status=status, **response)
+    mock_api.get(file_url, payload=drive_file(CONTENT))
 
     file = await upload(upload_chunk_size=4 * CHUNK, defer_commit=True)
 
@@ -503,7 +553,7 @@ async def test_timeout_retries_exhausted(
             session,
             "request",
             wraps=session.request,
-            side_effect=[DEFAULT, *[TimeoutError()] * attempts],
+            side_effect=[DEFAULT, *[TimeoutError()] * attempts, DEFAULT],
         ),
         pytest.raises(TimeoutError),
     ):
@@ -643,3 +693,206 @@ async def test_invalid_options(
         await upload(**options)
 
     assert not mock_api.ordered_requests
+
+
+async def test_upload_url_is_not_logged(
+    mock_api: aiointercept, upload: Upload, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test the log doesn't have the upload URL, which is already authenticated."""
+    caplog.set_level(logging.DEBUG, "onedrive_personal_sdk")
+    accept_upload(mock_api, CHUNK, 2 * CHUNK, 3 * CHUNK)
+
+    await upload()
+
+    assert "PUT https://upload.example.com - Status: 200" in caplog.text
+    assert UPLOAD_URL not in caplog.text
+
+
+async def test_lost_response_body_retried(
+    mock_api: aiointercept, upload: Upload
+) -> None:
+    """Test a chunk is sent again if the connection is lost during the response."""
+    mock_api.post(CREATE_SESSION_URL, payload=upload_session())
+    mock_api.put(UPLOAD_URL, payload=next_range(CHUNK))
+    mock_api.put(UPLOAD_URL, status=416)
+    mock_api.get(UPLOAD_URL, payload=next_range(CHUNK))
+    mock_api.put(UPLOAD_URL, payload=next_range(2 * CHUNK))
+    mock_api.put(UPLOAD_URL, payload=next_range(3 * CHUNK))
+    mock_api.put(UPLOAD_URL, payload=drive_file(CONTENT))
+
+    with patch.object(
+        ClientResponse,
+        "read",
+        autospec=True,
+        side_effect=fail_call(ClientResponse.read, 2, ClientPayloadError()),
+    ):
+        await upload()
+
+    assert sent_ranges(mock_api)[:3] == [(0, CHUNK), (0, CHUNK), (CHUNK, 2 * CHUNK)]
+
+
+async def test_special_name(mock_api: aiointercept, session: ClientSession) -> None:
+    """Test the name of the file is encoded in the URL, but not in the body."""
+    mock_api.post(re.compile(".*"), payload=upload_session())
+    mock_api.put(UPLOAD_URL, payload=drive_file(b"content"))
+
+    async def content() -> AsyncIterator[bytes]:
+        yield b"content"
+
+    await LargeFileUploadClient.upload(
+        AsyncMock(return_value="token"),
+        FileInfo("a#b?c.tar", 7, "folder-id", content()),
+        session=session,
+    )
+
+    create = mock_api.ordered_requests[0][1]
+    assert create.url.raw_path_qs == (
+        "/v1.0/me/drive/items/folder-id:/a%23b%3Fc.tar:/createUploadSession"
+    )
+    assert sent_json(mock_api, "POST")["name"] == "a#b?c.tar"
+
+
+@pytest.mark.parametrize(
+    ("headers", "delay"),
+    [
+        pytest.param({"Retry-After": "7"}, 7, id="seconds"),
+        pytest.param({"Retry-After": "Mon, 01 Jan 2024 00:00:00 GMT"}, 0, id="date"),
+        pytest.param({"Retry-After": "soon"}, 2, id="invalid"),
+        pytest.param({}, 2, id="missing"),
+    ],
+)
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("chunks_before", [0, 3], ids=["first_chunk", "last_chunk"])
+async def test_throttled(
+    mock_api: aiointercept,
+    upload: Upload,
+    retry_delay: AsyncMock,
+    chunks_before: int,
+    status: int,
+    headers: dict[str, str],
+    delay: float,
+) -> None:
+    """Test a chunk is sent again after the time the server asked for."""
+    mock_api.post(CREATE_SESSION_URL, payload=upload_session())
+    ends = [CHUNK, 2 * CHUNK, 3 * CHUNK]
+    for end in ends[:chunks_before]:
+        mock_api.put(UPLOAD_URL, payload=next_range(end))
+    mock_api.put(UPLOAD_URL, status=status, headers=headers)
+    for end in ends[chunks_before:]:
+        mock_api.put(UPLOAD_URL, payload=next_range(end))
+    mock_api.put(UPLOAD_URL, payload=drive_file(CONTENT))
+
+    await upload()
+
+    retry_delay.assert_awaited_once_with(delay)
+    assert len(sent_ranges(mock_api)) == 5
+
+
+def removed_sessions(mock_api: aiointercept) -> int:
+    """Return how often an upload session was removed."""
+    return [r.method for _, r in mock_api.ordered_requests].count("DELETE")
+
+
+async def test_failed_upload_is_removed(mock_api: aiointercept, upload: Upload) -> None:
+    """Test the stored chunks are removed if the upload fails."""
+    mock_api.post(CREATE_SESSION_URL, payload=upload_session())
+    mock_api.put(UPLOAD_URL, payload=next_range(CHUNK))
+    mock_api.put(UPLOAD_URL, status=400)
+
+    with pytest.raises(HttpRequestException):
+        await upload()
+
+    assert removed_sessions(mock_api) == 1
+    assert "Authorization" not in mock_api.ordered_requests[-1][1].headers
+
+
+async def test_cancelled_upload_is_removed(
+    mock_api: aiointercept, session: ClientSession
+) -> None:
+    """Test the stored chunks are removed if the upload is cancelled."""
+    mock_api.post(CREATE_SESSION_URL, payload=upload_session())
+    mock_api.put(UPLOAD_URL, payload=next_range(CHUNK))
+    first_chunk_stored = asyncio.Event()
+
+    async def content() -> AsyncIterator[bytes]:
+        yield CONTENT[: CHUNK + 1]
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(
+        LargeFileUploadClient.upload(
+            AsyncMock(return_value="token"),
+            FileInfo("backup.tar", SIZE, "folder-id", content()),
+            upload_chunk_size=CHUNK,
+            session=session,
+            progress_callback=lambda _: first_chunk_stored.set(),
+        )
+    )
+    await first_chunk_stored.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert removed_sessions(mock_api) == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(ClientPayloadError(), id="connection"),
+        pytest.param(TimeoutError(), id="timeout"),
+        pytest.param(RuntimeError("Session is closed"), id="unexpected"),
+    ],
+)
+async def test_original_error_is_raised(
+    mock_api: aiointercept, session: ClientSession, upload: Upload, error: Exception
+) -> None:
+    """Test no error while removing the stored chunks hides the one of the upload."""
+    mock_api.post(CREATE_SESSION_URL, payload=upload_session())
+    mock_api.put(UPLOAD_URL, status=400)
+
+    with (
+        patch.object(
+            session,
+            "request",
+            wraps=session.request,
+            side_effect=[DEFAULT, DEFAULT, error],
+        ) as request,
+        pytest.raises(HttpRequestException) as exc_info,
+    ):
+        await upload()
+
+    assert exc_info.value.status_code == 400
+    assert request.call_args.args == ("DELETE", UPLOAD_URL)
+
+
+async def test_finished_upload_is_not_removed(
+    mock_api: aiointercept, upload: Upload
+) -> None:
+    """Test nothing is removed after the file was stored."""
+    mock_api.post(CREATE_SESSION_URL, payload=upload_session())
+    mock_api.put(UPLOAD_URL, payload=drive_file(b"corrupt"))
+
+    with pytest.raises(HashMismatchError):
+        await upload(upload_chunk_size=4 * CHUNK)
+
+    assert removed_sessions(mock_api) == 0
+
+
+@pytest.mark.parametrize("status", [200, 400])
+async def test_own_session_is_closed(
+    mock_api: aiointercept, upload: Upload, status: int
+) -> None:
+    """Test the session that was created for an upload is closed."""
+    mock_api.post(CREATE_SESSION_URL, payload=upload_session())
+    mock_api.put(UPLOAD_URL, status=status, payload=drive_file(CONTENT))
+
+    with (
+        patch.object(
+            ClientSession, "close", autospec=True, side_effect=ClientSession.close
+        ) as close,
+        suppress(HttpRequestException),
+    ):
+        await upload(upload_chunk_size=4 * CHUNK, session=None)
+
+    close.assert_awaited_once()
