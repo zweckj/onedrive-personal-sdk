@@ -449,3 +449,52 @@ async def test_special_path(
     await client.get_drive_item(path)
 
     assert requested_paths(mock_api) == ["/v1.0/me/drive/items/root:/a%23b%20c.tar:"]
+
+
+async def test_own_session_is_closed(mock_api: aiointercept) -> None:
+    """Test the client closes the session it created."""
+    mock_api.get(ITEM_URL, payload=drive_folder())
+
+    with patch.object(
+        ClientSession, "close", autospec=True, side_effect=ClientSession.close
+    ) as close:
+        async with OneDriveClient(AsyncMock(return_value="token")) as client:
+            await client.get_drive_item("item-id")
+            close.assert_not_called()
+
+    close.assert_awaited_once()
+
+
+async def test_passed_session_stays_open(session: ClientSession) -> None:
+    """Test the client doesn't close a session it was given."""
+    async with OneDriveClient(AsyncMock(return_value="token"), session):
+        pass
+
+    assert not session.closed
+
+
+@pytest.mark.parametrize("transfer", ["upload", "download"])
+async def test_stalled_transfer(
+    mock_api: aiointercept,
+    session: ClientSession,
+    client: OneDriveClient,
+    transfer: str,
+) -> None:
+    """Test a transfer is aborted if it stalls, but has no total timeout.
+
+    The default total of aiohttp would abort large files on slow connections.
+    """
+    mock_api.put(f"{FOLDER_URL}/content", payload=drive_file(b""))
+    mock_api.get(f"{ITEM_URL}/content", body=b"")
+    calls = {
+        "upload": lambda: client.upload_file("root", "Backups", b""),
+        "download": lambda: client.download_drive_item("item-id"),
+    }
+
+    with patch.object(session, "request", wraps=session.request) as request:
+        await calls[transfer]()
+
+    timeout = request.call_args.kwargs["timeout"]
+    assert timeout.total is None
+    assert timeout.sock_connect
+    assert timeout.sock_read

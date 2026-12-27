@@ -265,6 +265,7 @@ class LargeFileUploadClient(OneDriveBaseClient):
             ) from err
         finally:
             await self._content_stream.aclose()
+            await self.close()
 
     async def create_upload_session(
         self,
