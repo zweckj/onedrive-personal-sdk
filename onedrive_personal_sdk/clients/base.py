@@ -4,6 +4,7 @@ import logging
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote, urlsplit
 
 from aiohttp import ClientError, ClientResponse, ClientSession
@@ -29,6 +30,19 @@ def _wrap_errors() -> Iterator[None]:
         raise TimeoutException from err
     except ClientError as err:
         raise ClientException from err
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Return the seconds of a Retry-After header, which can also be a date."""
+    if value is None:
+        return None
+    if value.isdecimal():
+        return float(value)
+    try:
+        date = parsedate_to_datetime(value)
+    except ValueError:
+        return None
+    return max(0.0, date.timestamp() - datetime.now(timezone.utc).timestamp())
 
 
 def item_url(path_or_id: str, name: str | None = None) -> str:
@@ -92,7 +106,11 @@ class OneDriveBaseClient:
                 raise AuthenticationError(response.status, message)
             if response.status == 404:
                 raise NotFoundError(response.status, message)
-            raise HttpRequestException(response.status, message)
+            raise HttpRequestException(
+                response.status,
+                message,
+                _parse_retry_after(response.headers.get("Retry-After")),
+            )
         return response
 
     async def _request_json(
@@ -105,5 +123,11 @@ class OneDriveBaseClient:
     ) -> dict:
         """Make a request to the API and get json."""
         response = await self._request(method, url, authorize, **kwargs)
+        return await self._read_json(response, content_type)
+
+    async def _read_json(
+        self, response: ClientResponse, content_type: str | None = "application/json"
+    ) -> dict:
+        """Read the json of a response."""
         with _wrap_errors():
             return await response.json(content_type=content_type)
